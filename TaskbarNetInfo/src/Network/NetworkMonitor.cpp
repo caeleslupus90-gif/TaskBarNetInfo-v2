@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <iphlpapi.h> // должен идти до netioapi.h: определяет NTSTATUS, нужный netioapi.h
 #include <netioapi.h>
 
 #include "NetworkMonitor.h"
