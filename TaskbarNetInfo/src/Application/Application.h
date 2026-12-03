@@ -1,45 +1,26 @@
 #pragma once
 
-#include <Windows.h>
+#include <windows.h>
+#include <string>
 
-class Application final
-{
+class Application {
 public:
-    Application() = default;
+    Application();
     ~Application();
 
-    Application(const Application&) = delete;
-    Application& operator=(const Application&) = delete;
-
-    int Run(HINSTANCE hInstance);
+    int Run();
 
 private:
-    static constexpr wchar_t kWindowClassName[] =
-        L"TaskbarNetInfo.ServiceWindow";
+    static LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam);
+    
+    HWND m_hWnd;
+    HINSTANCE m_hInstance;
+    HANDLE m_hMutex;
+    std::wstring m_appName;
+    std::wstring m_windowClassName;
 
-    static constexpr wchar_t kMutexName[] =
-        L"Local\\TaskbarNetInfo.Singleton";
-
-    static constexpr UINT_PTR kTimerId = 1;
-    static constexpr UINT kTimerIntervalMs = 1000;
-
-    static LRESULT CALLBACK WindowProc(
-        HWND window,
-        UINT message,
-        WPARAM wParam,
-        LPARAM lParam);
-
-    LRESULT HandleMessage(
-        HWND window,
-        UINT message,
-        WPARAM wParam,
-        LPARAM lParam);
-
-    bool RegisterWindowClass(HINSTANCE hInstance);
-    bool CreateServiceWindow(HINSTANCE hInstance);
-
-private:
-    HANDLE m_instanceMutex = nullptr;
-    HWND m_serviceWindow = nullptr;
-    HINSTANCE m_instance = nullptr;
+    bool Initialize();
+    void Cleanup();
+    void CreateHiddenWindow();
+    void SetupTimer();
 };

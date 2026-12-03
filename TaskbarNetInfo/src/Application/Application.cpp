@@ -1,217 +1,120 @@
 #include "Application.h"
+#include <stdexcept>
 
-Application::~Application()
-{
-    if (m_instanceMutex != nullptr)
-    {
-        ReleaseMutex(m_instanceMutex);
-        CloseHandle(m_instanceMutex);
-        m_instanceMutex = nullptr;
-    }
+Application::Application() 
+    : m_hWnd(nullptr), m_hInstance(GetModuleHandle(nullptr)), m_hMutex(nullptr) {
+    m_appName = L"TaskbarNetInfo";
+    m_windowClassName = L"TaskbarNetInfoWndClass";
 }
 
-int Application::Run(HINSTANCE hInstance)
-{
-    m_instance = hInstance;
-    
-    SetLastError(ERROR_SUCCESS);
-
-    // Защита от запуска нескольких экземпляров.
-    m_instanceMutex = CreateMutexW(
-        nullptr,
-        TRUE,
-        kMutexName);
-
-    if (m_instanceMutex == nullptr)
-    {
-        MessageBoxW(
-            nullptr,
-            L"Не удалось создать объект синхронизации.",
-            L"TaskbarNetInfo",
-            MB_OK | MB_ICONERROR);
-
-        return 1;
-    }
-
-    if (GetLastError() == ERROR_ALREADY_EXISTS)
-    {
-        CloseHandle(m_instanceMutex);
-        m_instanceMutex = nullptr;
-        return 0;
-    }
-
-    if (!RegisterWindowClass(hInstance))
-    {
-        MessageBoxW(
-            nullptr,
-            L"Не удалось зарегистрировать класс окна.",
-            L"TaskbarNetInfo",
-            MB_OK | MB_ICONERROR);
-
-        return 1;
-    }
-
-    if (!CreateServiceWindow(hInstance))
-    {
-        MessageBoxW(
-            nullptr,
-            L"Не удалось создать сервисное окно.",
-            L"TaskbarNetInfo",
-            MB_OK | MB_ICONERROR);
-
-        return 1;
-    }
-
-    // Основной цикл обработки сообщений Windows.
-    MSG message{};
-
-    while (true)
-    {
-        const BOOL result = GetMessageW(
-            &message,
-            nullptr,
-            0,
-            0);
-
-        if (result == 0)
-        {
-            break;
-        }
-
-        if (result == -1)
-        {
-            return 1;
-        }
-
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
-
-    return static_cast<int>(message.wParam);
+Application::~Application() {
+    Cleanup();
 }
 
-bool Application::RegisterWindowClass(HINSTANCE hInstance)
-{
-    WNDCLASSEXW windowClass{};
-
-    windowClass.cbSize = sizeof(WNDCLASSEXW);
-    windowClass.lpfnWndProc = &Application::WindowProc;
-    windowClass.hInstance = hInstance;
-    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    windowClass.lpszClassName = kWindowClassName;
-
-    if (RegisterClassExW(&windowClass) == 0)
-    {
-        return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+bool Application::Initialize() {
+    // Защита от запуска нескольких экземпляров
+    m_hMutex = CreateMutexW(nullptr, TRUE, L"Global\\TaskbarNetInfo_SingleInstance_Mutex");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        return false; 
     }
 
+    CreateHiddenWindow();
+    SetupTimer();
     return true;
 }
 
-bool Application::CreateServiceWindow(HINSTANCE hInstance)
-{
-    // HWND_MESSAGE создаёт невидимое сервисное окно,
-    // не отображаемое в панели задач и списке окон.
-    m_serviceWindow = CreateWindowExW(
+void Application::CreateHiddenWindow() {
+    WNDCLASSEXW wcex = {};
+    wcex.cbSize = sizeof(WNDCLASSEXW);
+    wcex.lpfnWndProc = WndProc;
+    wcex.hInstance = m_hInstance;
+    wcex.lpszClassName = m_windowClassName.c_str();
+
+    RegisterClassExW(&wcex);
+
+    // Создаем message-only window (невидимое, существует только для обработки сообщений)
+    m_hWnd = CreateWindowExW(
         0,
-        kWindowClassName,
-        L"TaskbarNetInfo Service",
+        m_windowClassName.c_str(),
+        m_appName.c_str(),
         0,
-        0,
-        0,
-        0,
-        0,
-        HWND_MESSAGE,
+        0, 0, 0, 0,
+        HWND_MESSAGE, 
         nullptr,
-        hInstance,
-        this);
+        m_hInstance,
+        this 
+    );
 
-    return m_serviceWindow != nullptr;
+    if (!m_hWnd) {
+        throw std::runtime_error("Failed to create message-only window");
+    }
 }
 
-LRESULT CALLBACK Application::WindowProc(
-    HWND window,
-    UINT message,
-    WPARAM wParam,
-    LPARAM lParam)
-{
-    Application* application = nullptr;
-
-    if (message == WM_NCCREATE)
-    {
-        const auto* createInfo =
-            reinterpret_cast<const CREATESTRUCTW*>(lParam);
-
-        application =
-            static_cast<Application*>(createInfo->lpCreateParams);
-
-        SetWindowLongPtrW(
-            window,
-            GWLP_USERDATA,
-            reinterpret_cast<LONG_PTR>(application));
-    }
-    else
-    {
-        application = reinterpret_cast<Application*>(
-            GetWindowLongPtrW(window, GWLP_USERDATA));
-    }
-
-    if (application != nullptr)
-    {
-        return application->HandleMessage(
-            window,
-            message,
-            wParam,
-            lParam);
-    }
-
-    return DefWindowProcW(
-        window,
-        message,
-        wParam,
-        lParam);
+void Application::SetupTimer() {
+    // Базовый таймер на 1000 мс. В Итерации 2 здесь будут интервалы из настроек.
+    SetTimer(m_hWnd, 1, 1000, nullptr);
 }
 
-LRESULT Application::HandleMessage(
-    HWND window,
-    UINT message,
-    WPARAM wParam,
-    LPARAM lParam)
-{
-    switch (message)
-    {
-    case WM_CREATE:
-        // Основа для периодического обновления данных.
-        if (SetTimer(
-            window,
-            kTimerId,
-            kTimerIntervalMs,
-            nullptr) == 0)
-        {
-            return -1;
-        }
-
-        return 0;
-
-    case WM_TIMER:
-        if (wParam == kTimerId)
-        {
-            // Здесь позднее будет выполняться обновление
-            // сетевой статистики и состояния приложения.
-        }
-
-        return 0;
-
-    case WM_DESTROY:
-        KillTimer(window, kTimerId);
-        PostQuitMessage(0);
-        return 0;
-
-    default:
-        return DefWindowProcW(
-            window,
-            message,
-            wParam,
-            lParam);
+void Application::Cleanup() {
+    if (m_hWnd) {
+        KillTimer(m_hWnd, 1);
+        DestroyWindow(m_hWnd);
+        m_hWnd = nullptr;
     }
+    UnregisterClassW(m_windowClassName.c_str(), m_hInstance);
+    
+    if (m_hMutex) {
+        ReleaseMutex(m_hMutex);
+        CloseHandle(m_hMutex);
+        m_hMutex = nullptr;
+    }
+}
+
+int Application::Run() {
+    if (!Initialize()) {
+        return 1; // Приложение уже запущено, тихий выход
+    }
+
+    MSG msg = {};
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+
+    return static_cast<int>(msg.wParam);
+}
+
+LRESULT CALLBACK Application::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    Application* pApp = nullptr;
+
+    if (message == WM_NCCREATE) {
+        CREATESTRUCTW* pCreate = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        pApp = static_cast<Application*>(pCreate->lpCreateParams);
+        SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pApp));
+    } else {
+        pApp = reinterpret_cast<Application*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+    }
+
+    if (pApp) {
+        switch (message) {
+        case WM_TIMER:
+            // Заглушка для Итерации 2 (сетевой мониторинг)
+            OutputDebugStringW(L"Timer tick\n");
+            break;
+
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            break;
+
+        case WM_ENDSESSION:
+            if (wParam) {
+                PostQuitMessage(0);
+            }
+            break;
+
+        default:
+            return DefWindowProcW(hWnd, message, wParam, lParam);
+        }
+    }
+    return 0;
 }
