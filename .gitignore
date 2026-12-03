@@ -388,3 +388,9 @@ MigrationBackup/
 # Helpers
 PackProject.py
 TaskbarNetInfo-source.zip
+# Visual Studio
+bin/
+obj/
+.vs/
+*.aps
+*.user

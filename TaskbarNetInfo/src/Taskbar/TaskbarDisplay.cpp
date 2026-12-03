@@ -1,0 +1,357 @@
+#include "TaskbarDisplay.h"
+#include "../Messages.h"
+
+#include <shellapi.h>
+
+#include <algorithm>
+
+namespace {
+
+const wchar_t kClassName[] = L"TaskbarNetInfoView";
+
+int Scale(int v, UINT dpi) { return MulDiv(v, static_cast<int>(dpi), 96); }
+
+bool SystemUsesLightTheme() {
+    DWORD v = 0, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS) {
+        return v != 0;
+    }
+    return false;
+}
+
+bool IsWindows11() {
+    wchar_t build[16] = {};
+    DWORD size = sizeof(build);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                     L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, build, &size) != ERROR_SUCCESS) {
+        return false;
+    }
+    return _wtoi(build) >= 22000;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+bool TaskbarDisplay::Create(HINSTANCE inst, HWND owner) {
+    m_inst = inst;
+    m_owner = owner;
+    m_isWin11 = IsWindows11();
+    m_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kClassName;
+    if (!RegisterClassExW(&wc)) return false;
+
+    // TOOLWINDOW — без кнопки на панели задач и в Alt+Tab; NOACTIVATE — не отбирает фокус.
+    m_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                             kClassName, L"TaskbarNetInfo", WS_POPUP, 0, 0, 1, 1,
+                             nullptr, nullptr, inst, this);
+    if (!m_hwnd) return false;
+
+    m_memDC = CreateCompatibleDC(nullptr);
+    return m_memDC != nullptr;
+}
+
+void TaskbarDisplay::Destroy() {
+    ReleaseRebarSpace();
+    if (m_hwnd) {
+        DestroyWindow(m_hwnd);
+        m_hwnd = nullptr;
+        UnregisterClassW(kClassName, m_inst);
+    }
+    if (m_memDC) {
+        if (m_oldFont) SelectObject(m_memDC, m_oldFont);
+        DeleteDC(m_memDC);
+        m_memDC = nullptr;
+    }
+    if (m_font) {
+        DeleteObject(m_font);
+        m_font = nullptr;
+    }
+}
+
+void TaskbarDisplay::Reattach() {
+    m_tray = m_notify = m_rebar = nullptr;
+    m_rebarShrunk = false; // новый Explorer создал панель заново
+    m_signature.clear();
+}
+
+// ---------------------------------------------------------------------------
+LRESULT CALLBACK TaskbarDisplay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    TaskbarDisplay* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        self = static_cast<TaskbarDisplay*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<TaskbarDisplay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        switch (msg) {
+        case WM_RBUTTONUP:
+            PostMessageW(self->m_owner, WM_APP_MENU, 0, 0);
+            return 0;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_ENDSESSION:
+            if (wp) PostMessageW(self->m_owner, WM_CLOSE, 0, 0);
+            return 0;
+        case WM_POWERBROADCAST:
+            // После сна сеть меняется без уведомлений — принудительно обновляем.
+            if (wp == PBT_APMRESUMEAUTOMATIC) PostMessageW(self->m_owner, WM_APP_NETCHANGE, 1, 0);
+            return TRUE;
+        default:
+            // Перезапуск Explorer: рассылается только окнам верхнего уровня.
+            if (self->m_taskbarCreatedMsg && msg == self->m_taskbarCreatedMsg) {
+                PostMessageW(self->m_owner, WM_APP_TASKBARCREATED, 0, 0);
+                return 0;
+            }
+            break;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
+bool TaskbarDisplay::FindTaskbar() {
+    if (!IsWindow(m_tray)) {
+        m_tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        m_notify = m_rebar = nullptr;
+        m_rebarShrunk = false;
+    }
+    if (!m_tray) return false;
+    if (!IsWindow(m_notify)) m_notify = FindWindowExW(m_tray, nullptr, L"TrayNotifyWnd", nullptr);
+    if (!m_isWin11 && !IsWindow(m_rebar)) m_rebar = FindWindowExW(m_tray, nullptr, L"ReBarWindow32", nullptr);
+    return true;
+}
+
+// Панель должна быть горизонтальной, видимой на экране, и не должно быть полноэкранного приложения.
+bool TaskbarDisplay::TaskbarUsable(const RECT& tray) const {
+    if (!IsWindowVisible(m_tray)) return false;
+
+    const int tw = tray.right - tray.left;
+    const int th = tray.bottom - tray.top;
+    if (tw <= th) return false; // вертикальная панель не поддерживается
+
+    // Автоскрытая панель уходит за край экрана — показывать нечего.
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromRect(&tray, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    RECT vis = {};
+    if (!IntersectRect(&vis, &tray, &mi.rcMonitor) || (vis.bottom - vis.top) < th / 2) return false;
+
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&state))
+        && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)) {
+        return false;
+    }
+    return true;
+}
+
+void TaskbarDisplay::RebuildFont(UINT dpi) {
+    // Системный шрифт сообщений (Segoe UI 9 pt) в масштабе DPI панели задач.
+    LOGFONTW lf = {};
+    NONCLIENTMETRICSW ncm = {};
+    ncm.cbSize = sizeof(ncm);
+    if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi)) {
+        lf = ncm.lfMessageFont;
+    } else {
+        lf.lfHeight = -MulDiv(9, static_cast<int>(dpi), 72);
+        wcscpy_s(lf.lfFaceName, L"Segoe UI");
+    }
+    lf.lfQuality = ANTIALIASED_QUALITY; // серое сглаживание: ClearType несовместим с альфа-каналом
+
+    HFONT font = CreateFontIndirectW(&lf);
+    if (!font) return;
+
+    HGDIOBJ old = SelectObject(m_memDC, font);
+    if (!m_oldFont) m_oldFont = old;
+    if (m_font) DeleteObject(m_font);
+    m_font = font;
+    m_dpi = dpi;
+
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(m_memDC, &tm);
+    m_lineH = tm.tmHeight;
+}
+
+int TaskbarDisplay::TextWidth(const std::wstring& s) const {
+    SIZE sz = {};
+    GetTextExtentPoint32W(m_memDC, s.c_str(), static_cast<int>(s.size()), &sz);
+    return sz.cx;
+}
+
+// ---------------------------------------------------------------------------
+void TaskbarDisplay::Hide() {
+    ReleaseRebarSpace();
+    if (m_shown) {
+        ShowWindow(m_hwnd, SW_HIDE);
+        m_shown = false;
+        m_signature.clear();
+    }
+}
+
+void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
+    if (!m_hwnd) return;
+    if (!enabled || items.empty() || !FindTaskbar()) {
+        Hide();
+        return;
+    }
+
+    RECT tray = {};
+    if (!GetWindowRect(m_tray, &tray) || !TaskbarUsable(tray)) {
+        Hide();
+        return;
+    }
+
+    UINT dpi = GetDpiForWindow(m_tray);
+    if (dpi == 0) dpi = 96;
+    if (dpi != m_dpi || !m_font) RebuildFont(dpi);
+    if (!m_font) return;
+
+    // Раскладка: две строки, элементы идут по столбцам (↓/↑, затем LAN/WAN).
+    const int n = static_cast<int>(items.size());
+    const int rows = std::min(n, 2);
+    const int cols = (n + 1) / 2;
+    std::vector<int> colW(cols, 0);
+    for (int i = 0; i < n; ++i) {
+        const int w = std::max(TextWidth(items[i].widthRef), TextWidth(items[i].text));
+        colW[i / 2] = std::max(colW[i / 2], w);
+    }
+
+    const int padX = Scale(4, dpi);
+    const int padY = Scale(2, dpi);
+    const int gap = Scale(12, dpi);
+    int w = padX * 2 + gap * (cols - 1);
+    for (int cw : colW) w += cw;
+    int h = rows * m_lineH + padY * 2;
+    const int trayH = tray.bottom - tray.top;
+    h = std::min(h, trayH);
+
+    // Позиция: слева от области уведомлений, по центру панели по вертикали.
+    RECT notify = {};
+    int right;
+    if (m_notify && GetWindowRect(m_notify, &notify) && notify.right > notify.left
+        && notify.left > tray.left && notify.left <= tray.right) {
+        right = notify.left;
+    } else {
+        right = tray.right - Scale(200, dpi); // область уведомлений не найдена — приблизительно
+    }
+    const int x = right - w;
+    const int y = tray.top + (trayH - h) / 2;
+
+    const bool light = SystemUsesLightTheme();
+
+    // Перерисовываем только при изменении содержимого/геометрии (без мерцания).
+    std::wstring sig;
+    for (const auto& it : items) sig += it.text + L'\n';
+    sig += std::to_wstring(x) + L',' + std::to_wstring(y) + L',' + std::to_wstring(w) + L','
+           + std::to_wstring(h) + L',' + std::to_wstring(dpi) + (light ? L"L" : L"D");
+
+    if (sig != m_signature || !m_shown) {
+        Render(items, colW, w, h, x, y, light);
+        m_signature = sig;
+    }
+
+    if (!m_shown) {
+        ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
+        m_shown = true;
+    }
+    EnsureAboveTaskbar();
+    if (!m_isWin11) ReserveRebarSpace(x);
+}
+
+void TaskbarDisplay::Render(const std::vector<Item>& items, const std::vector<int>& colW, int w, int h,
+                            int x, int y, bool light) {
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(m_memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        return;
+    }
+    HGDIOBJ oldBmp = SelectObject(m_memDC, dib);
+
+    // 1) Белый текст на чёрном: яркость пикселя = покрытие (альфа) глифа.
+    memset(bits, 0, static_cast<size_t>(w) * h * 4);
+    SetBkMode(m_memDC, TRANSPARENT);
+    SetTextColor(m_memDC, RGB(255, 255, 255));
+
+    const int padX = Scale(4, m_dpi);
+    const int padY = Scale(2, m_dpi);
+    const int gap = Scale(12, m_dpi);
+    std::vector<int> colX(colW.size());
+    int cx = padX;
+    for (size_t c = 0; c < colW.size(); ++c) {
+        colX[c] = cx;
+        cx += colW[c] + gap;
+    }
+    for (size_t i = 0; i < items.size(); ++i) {
+        RECT rc = {colX[i / 2], padY + static_cast<int>(i % 2) * m_lineH, colX[i / 2] + colW[i / 2] + gap,
+                   padY + static_cast<int>(i % 2 + 1) * m_lineH};
+        DrawTextW(m_memDC, items[i].text.c_str(), -1, &rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    }
+
+    // 2) Покрытие → premultiplied ARGB цвета текста (светлого или тёмного — по теме панели).
+    //    Фон получает альфу 1: визуально прозрачен, но принимает щелчки мыши (меню).
+    const UINT tc = light ? 0u : 255u;
+    DWORD* px = static_cast<DWORD*>(bits);
+    for (int i = 0, total = w * h; i < total; ++i) {
+        const DWORD p = px[i];
+        const DWORD cov = std::max({(p >> 16) & 0xFFu, (p >> 8) & 0xFFu, p & 0xFFu});
+        const DWORD a = cov ? cov : 1u;
+        const DWORD c = tc * a / 255u;
+        px[i] = (a << 24) | (c << 16) | (c << 8) | c;
+    }
+
+    POINT dst = {x, y};
+    SIZE size = {w, h};
+    POINT src = {0, 0};
+    BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    UpdateLayeredWindow(m_hwnd, nullptr, &dst, &size, m_memDC, &src, 0, &bf, ULW_ALPHA);
+
+    SelectObject(m_memDC, oldBmp);
+    DeleteObject(dib);
+}
+
+// Окно и панель задач — оба topmost; если панель оказалась выше (её активировали),
+// поднимаем своё окно. Если над панелью лежит что-то ещё (меню «Пуск») — не вмешиваемся.
+void TaskbarDisplay::EnsureAboveTaskbar() {
+    for (HWND h = GetWindow(m_tray, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV)) {
+        if (h == m_hwnd) return;
+    }
+    SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+// Windows 10: освободить место справа в области кнопок приложений.
+void TaskbarDisplay::ReserveRebarSpace(int ourLeft) {
+    RECT rb = {};
+    if (!m_rebar || !GetWindowRect(m_rebar, &rb) || rb.right <= ourLeft) return;
+    const int newW = ourLeft - rb.left;
+    if (newW <= 0) return;
+    SetWindowPos(m_rebar, nullptr, 0, 0, newW, rb.bottom - rb.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    m_rebarShrunk = true;
+}
+
+void TaskbarDisplay::ReleaseRebarSpace() {
+    if (!m_rebarShrunk) return;
+    m_rebarShrunk = false;
+    RECT rb = {}, nt = {};
+    if (IsWindow(m_rebar) && IsWindow(m_notify) && GetWindowRect(m_rebar, &rb) && GetWindowRect(m_notify, &nt)
+        && nt.left > rb.left) {
+        SetWindowPos(m_rebar, nullptr, 0, 0, nt.left - rb.left, rb.bottom - rb.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}

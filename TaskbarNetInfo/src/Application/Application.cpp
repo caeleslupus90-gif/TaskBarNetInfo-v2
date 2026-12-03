@@ -1,120 +1,291 @@
 #include "Application.h"
-#include <stdexcept>
 
-Application::Application() 
-    : m_hWnd(nullptr), m_hInstance(GetModuleHandle(nullptr)), m_hMutex(nullptr) {
-    m_appName = L"TaskbarNetInfo";
-    m_windowClassName = L"TaskbarNetInfoWndClass";
+#include "../Messages.h"
+#include "../Settings/SettingsDialog.h"
+#include "../resource.h"
+
+namespace {
+
+const wchar_t kClassName[] = L"TaskbarNetInfoWndClass";
+const wchar_t kMutexName[] = L"Local\\TaskbarNetInfo.SingleInstance";
+
+const UINT_PTR kTimerTick = 1;
+const UINT_PTR kTimerNet = 2;
+const UINT kNetDebounceMs = 800;       // сеть «дребезжит» несколькими уведомлениями подряд
+const ULONGLONG kLanRecheckMs = 15000; // страховка на случай пропущенных уведомлений
+
+// Скорость в удобных единицах: до 999.x в текущей, дальше — следующая.
+std::wstring FormatSpeed(double bytesPerSec, bool bits) {
+    double v = bits ? bytesPerSec * 8.0 : bytesPerSec;
+    const double base = bits ? 1000.0 : 1024.0;
+    static const wchar_t* const kBytes[] = {L"B/s", L"KB/s", L"MB/s", L"GB/s"};
+    static const wchar_t* const kBits[] = {L"bps", L"Kbps", L"Mbps", L"Gbps"};
+    const wchar_t* const* units = bits ? kBits : kBytes;
+
+    int u = 0;
+    while (v >= 1000.0 && u < 3) {
+        v /= base;
+        ++u;
+    }
+    const int decimals = (u == 0) ? 0 : (u == 1 ? 1 : 2);
+    wchar_t buf[32];
+    swprintf_s(buf, L"%.*f %ls", decimals, v, units[u]);
+    return buf;
 }
+
+// Вызываются из потоков пула — только PostMessage.
+VOID WINAPI OnInterfaceChange(PVOID ctx, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) {
+    PostMessageW(static_cast<HWND>(ctx), WM_APP_NETCHANGE, 0, 0);
+}
+
+VOID WINAPI OnAddressChange(PVOID ctx, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) {
+    PostMessageW(static_cast<HWND>(ctx), WM_APP_NETCHANGE, 0, 0);
+}
+
+} // namespace
+
+Application::Application(HINSTANCE inst) : m_inst(inst) {}
 
 Application::~Application() {
     Cleanup();
 }
 
+// ---------------------------------------------------------------------------
 bool Application::Initialize() {
-    // Защита от запуска нескольких экземпляров
-    m_hMutex = CreateMutexW(nullptr, TRUE, L"Global\\TaskbarNetInfo_SingleInstance_Mutex");
+    // Один экземпляр на сеанс. Повторный запуск включает отображение (если оно было
+    // выключено через меню — иначе вернуть его было бы нечем: значка в трее нет).
+    m_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+    if (!m_mutex) return false;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        return false; 
+        HWND other = FindWindowExW(HWND_MESSAGE, nullptr, kClassName, nullptr);
+        if (other) PostMessageW(other, WM_APP_ACTIVATE, 0, 0);
+        return false;
     }
 
-    CreateHiddenWindow();
-    SetupTimer();
+    m_settings.Load();
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = m_inst;
+    wc.lpszClassName = kClassName;
+    if (!RegisterClassExW(&wc)) return false;
+    m_classRegistered = true;
+
+    // Служебное окно только для сообщений: невидимое, без кнопки на панели задач.
+    m_hwnd = CreateWindowExW(0, kClassName, L"TaskbarNetInfo", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, m_inst, this);
+    if (!m_hwnd) return false;
+
+    if (!m_display.Create(m_inst, m_hwnd)) return false;
+
+    m_ip.RefreshLan();
+    m_ip.Start(m_hwnd, m_settings.wanIntervalSec, m_settings.wanUrls);
+    m_nextLanCheck = GetTickCount64() + kLanRecheckMs;
+
+    // Уведомления об изменении сети (сбой регистрации не критичен: есть периодическая проверка).
+    NotifyIpInterfaceChange(AF_UNSPEC, OnInterfaceChange, m_hwnd, FALSE, &m_notifyIface);
+    NotifyUnicastIpAddressChange(AF_UNSPEC, OnAddressChange, m_hwnd, FALSE, &m_notifyAddr);
+
+    m_net.Update(); // базовая точка для расчёта скорости
+    StartTick();
+    UpdateDisplay();
     return true;
 }
 
-void Application::CreateHiddenWindow() {
-    WNDCLASSEXW wcex = {};
-    wcex.cbSize = sizeof(WNDCLASSEXW);
-    wcex.lpfnWndProc = WndProc;
-    wcex.hInstance = m_hInstance;
-    wcex.lpszClassName = m_windowClassName.c_str();
-
-    RegisterClassExW(&wcex);
-
-    // Создаем message-only window (невидимое, существует только для обработки сообщений)
-    m_hWnd = CreateWindowExW(
-        0,
-        m_windowClassName.c_str(),
-        m_appName.c_str(),
-        0,
-        0, 0, 0, 0,
-        HWND_MESSAGE, 
-        nullptr,
-        m_hInstance,
-        this 
-    );
-
-    if (!m_hWnd) {
-        throw std::runtime_error("Failed to create message-only window");
-    }
-}
-
-void Application::SetupTimer() {
-    // Базовый таймер на 1000 мс. В Итерации 2 здесь будут интервалы из настроек.
-    SetTimer(m_hWnd, 1, 1000, nullptr);
-}
-
 void Application::Cleanup() {
-    if (m_hWnd) {
-        KillTimer(m_hWnd, 1);
-        DestroyWindow(m_hWnd);
-        m_hWnd = nullptr;
+    if (m_hwnd) {
+        KillTimer(m_hwnd, kTimerTick);
+        KillTimer(m_hwnd, kTimerNet);
     }
-    UnregisterClassW(m_windowClassName.c_str(), m_hInstance);
-    
-    if (m_hMutex) {
-        ReleaseMutex(m_hMutex);
-        CloseHandle(m_hMutex);
-        m_hMutex = nullptr;
+    if (m_notifyIface) { CancelMibChangeNotify2(m_notifyIface); m_notifyIface = nullptr; }
+    if (m_notifyAddr) { CancelMibChangeNotify2(m_notifyAddr); m_notifyAddr = nullptr; }
+
+    m_ip.Stop();
+    m_display.Destroy(); // возвращает панель задач в исходное состояние (Windows 10)
+
+    if (m_hwnd) {
+        DestroyWindow(m_hwnd);
+        m_hwnd = nullptr;
+    }
+    if (m_classRegistered) {
+        UnregisterClassW(kClassName, m_inst);
+        m_classRegistered = false;
+    }
+    if (m_mutex) {
+        CloseHandle(m_mutex);
+        m_mutex = nullptr;
     }
 }
 
 int Application::Run() {
     if (!Initialize()) {
-        return 1; // Приложение уже запущено, тихий выход
+        Cleanup();
+        return 1;
     }
 
     MSG msg = {};
-    while (GetMessage(&msg, nullptr, 0, 0)) {
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
-        DispatchMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
+    Cleanup();
     return static_cast<int>(msg.wParam);
 }
 
-LRESULT CALLBACK Application::WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    Application* pApp = nullptr;
+// ---------------------------------------------------------------------------
+void Application::StartTick() {
+    SetTimer(m_hwnd, kTimerTick, static_cast<UINT>(m_settings.statsIntervalMs), nullptr);
+}
 
-    if (message == WM_NCCREATE) {
-        CREATESTRUCTW* pCreate = reinterpret_cast<CREATESTRUCTW*>(lParam);
-        pApp = static_cast<Application*>(pCreate->lpCreateParams);
-        SetWindowLongPtrW(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pApp));
+void Application::OnTick() {
+    m_net.Update();
+
+    const ULONGLONG now = GetTickCount64();
+    if (now >= m_nextLanCheck) {
+        m_nextLanCheck = now + kLanRecheckMs;
+        if (m_ip.RefreshLan()) m_ip.OnConnectionChanged();
+    }
+    UpdateDisplay();
+}
+
+void Application::OnNetworkChanged(bool force) {
+    m_nextLanCheck = GetTickCount64() + kLanRecheckMs;
+    // Основное подключение сменилось (другая сеть, адрес, шлюз) — внешний адрес мог измениться.
+    if (m_ip.RefreshLan() || force) m_ip.OnConnectionChanged();
+    UpdateDisplay();
+}
+
+void Application::UpdateDisplay() {
+    std::vector<TaskbarDisplay::Item> items;
+    const bool bits = m_settings.speedUnits == 1;
+
+    if (m_settings.showDown) {
+        items.push_back({L"\u2193 " + FormatSpeed(m_net.DownloadBytesPerSec(), bits), L"\u2193 999.99 MB/s"});
+    }
+    if (m_settings.showUp) {
+        items.push_back({L"\u2191 " + FormatSpeed(m_net.UploadBytesPerSec(), bits), L"\u2191 999.99 MB/s"});
+    }
+    if (m_settings.showLan) {
+        items.push_back({L"LAN " + (m_ip.Lan().empty() ? std::wstring(L"--") : m_ip.Lan()),
+                         L"LAN 255.255.255.255"});
+    }
+    if (m_settings.showWan) {
+        const std::wstring wan = m_ip.Wan();
+        items.push_back({L"WAN " + (wan.empty() ? std::wstring(L"--") : wan), L"WAN 255.255.255.255"});
+    }
+    m_display.Update(items, m_settings.displayEnabled);
+}
+
+void Application::ApplySettings() {
+    m_settings.Save();
+    m_ip.Configure(m_settings.wanIntervalSec, m_settings.wanUrls);
+    StartTick();
+    UpdateDisplay();
+}
+
+void Application::ShowMenu() {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Настройки…");
+    AppendMenuW(menu, MF_STRING | (m_settings.displayEnabled ? MF_CHECKED : 0), IDM_TOGGLE,
+                L"Показывать в панели задач");
+    AppendMenuW(menu, MF_STRING, IDM_REFRESH_WAN, L"Обновить WAN IP");
+    AppendMenuW(menu, MF_STRING | (Settings::IsAutostartEnabled() ? MF_CHECKED : 0), IDM_AUTOSTART,
+                L"Автозапуск Windows");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"Выход");
+
+    POINT pt = {};
+    GetCursorPos(&pt);
+    const HWND owner = m_display.Hwnd();
+    SetForegroundWindow(owner); // иначе меню не закроется щелчком снаружи
+    const UINT cmd = static_cast<UINT>(TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN,
+        pt.x, pt.y, 0, owner, nullptr));
+    PostMessageW(owner, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+    case IDM_SETTINGS:
+        if (ShowSettingsDialog(m_inst, owner, m_settings)) ApplySettings();
+        break;
+    case IDM_TOGGLE:
+        m_settings.displayEnabled = !m_settings.displayEnabled;
+        m_settings.Save();
+        UpdateDisplay();
+        break;
+    case IDM_REFRESH_WAN:
+        m_ip.RequestWanRefresh();
+        break;
+    case IDM_AUTOSTART:
+        Settings::SetAutostart(!Settings::IsAutostartEnabled());
+        break;
+    case IDM_EXIT:
+        DestroyWindow(m_hwnd);
+        break;
+    default:
+        break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+LRESULT CALLBACK Application::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    Application* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        self = static_cast<Application*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     } else {
-        pApp = reinterpret_cast<Application*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+        self = reinterpret_cast<Application*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
 
-    if (pApp) {
-        switch (message) {
+    if (self) {
+        switch (msg) {
         case WM_TIMER:
-            // Заглушка для Итерации 2 (сетевой мониторинг)
-            OutputDebugStringW(L"Timer tick\n");
-            break;
+            if (wp == kTimerTick) {
+                self->OnTick();
+            } else if (wp == kTimerNet) {
+                KillTimer(hwnd, kTimerNet);
+                const bool force = self->m_netForce;
+                self->m_netForce = false;
+                self->OnNetworkChanged(force);
+            }
+            return 0;
+
+        case WM_APP_NETCHANGE:
+            if (wp) self->m_netForce = true;
+            SetTimer(hwnd, kTimerNet, kNetDebounceMs, nullptr); // повторный SetTimer перезапускает отсчёт
+            return 0;
+
+        case WM_APP_WAN:
+            self->UpdateDisplay();
+            return 0;
+
+        case WM_APP_MENU:
+            self->ShowMenu();
+            return 0;
+
+        case WM_APP_TASKBARCREATED:
+            self->m_display.Reattach();
+            self->UpdateDisplay();
+            return 0;
+
+        case WM_APP_ACTIVATE:
+            if (!self->m_settings.displayEnabled) {
+                self->m_settings.displayEnabled = true;
+                self->m_settings.Save();
+            }
+            self->UpdateDisplay();
+            return 0;
 
         case WM_DESTROY:
             PostQuitMessage(0);
-            break;
-
-        case WM_ENDSESSION:
-            if (wParam) {
-                PostQuitMessage(0);
-            }
-            break;
+            return 0;
 
         default:
-            return DefWindowProcW(hWnd, message, wParam, lParam);
+            break;
         }
     }
-    return 0;
+    return DefWindowProcW(hwnd, msg, wp, lp);
 }
