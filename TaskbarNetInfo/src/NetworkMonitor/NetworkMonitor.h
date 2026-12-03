@@ -1,7 +1,28 @@
 #pragma once
 
+// ---------------------------------------------------------------------------
+// Корректный порядок системных заголовков.
+//
+// windows.h по умолчанию подтягивает устаревший ws1_32.h (Winsock 1): его
+// макросы/структуры конфликтуют с winsock2.h, если второй подключается позже
+// — отсюда C2011/C4005 ("sockaddr: переопределение", "FD_ACCEPT: изменение
+// макроопределения") и каскад C2065/C2447 ниже по файлу. Поэтому winsock2.h
+// (+ ws2ipdef.h) ОБЯЗАТЕЛЬНО до windows.h. iphlpapi.h без WINVER/_WIN32_WINNT
+// >= 0x0600 не объявляет IP Helper v2 (GetIfTable2 и др.) — определяем их здесь,
+// чтобы заголовок был самодостаточным при любом порядке включения.
+// ---------------------------------------------------------------------------
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#ifndef WINVER
+#define WINVER 0x0A00
+#endif
+
+#include <winsock2.h>
+#include <ws2ipdef.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <string>
 #include <vector>
 #include <cstdint>

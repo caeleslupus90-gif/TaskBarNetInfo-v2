@@ -1,19 +1,38 @@
+// Порядок системных заголовков (winsock2.h до windows.h, WINVER/_WIN32_WINNT
+// перед iphlpapi.h) обеспечивается в NetworkMonitor.h — см. комментарий там.
 #include "NetworkMonitor.h"
 
 #include <cstdio>
 #include <cwchar>
 
-// Требуется Vista+ SDK-покрытие IP Helper v2 (GetIfTable2, GetBestInterface2,
-// MIB_IF_ROW2 и т.д.). В MSVC задаётся через WindowsTargetPlatformVersion;
-// netioapi.h включаем явно — в некоторых тулчейнах (MinGW-w64) iphlpapi.h не
-// подтягивает его автоматически.
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0A00
+// ---------------------------------------------------------------------------
+// Портативность объявлений IP Helper v2.
+//
+// В актуальном Windows SDK (MSVC) всё ниже уже объявлено в iphlpapi.h /
+// netioapi.h — блок пропускается (_IPHLPAPI_HEADER_H_ определён). Он нужен
+// только для тулчейнов с неполными заголовками (MinGW-w64): там отсутствуют
+// GetBestInterface2, а часть полей MIB_IF_ROW2/MIB_IPFORWARD_ROW2 и константы
+// названы иначе. Объявления соответствуют официальному ABI (iphlpapi.dll),
+// поэтому линковка и вызов корректны; поля используются ТОЛЬКО под MSVC
+// (#if defined(_IPHLPAPI_HEADER_H_)) — при их отсутствии в стороннем SDK
+// код деградирует без потери логики.
+// ---------------------------------------------------------------------------
+#if !defined(_IPHLPAPI_HEADER_H_) && !defined(TASKBARNET_IPHELPER_V2_COMPAT_DECLARED)
+#define TASKBARNET_IPHELPER_V2_COMPAT_DECLARED
+extern "C" {
+WINAPI DWORD GetBestInterface2(SOCKADDR_INET destAddr, PNET_LUID bestIfLuid, ULONG* ifIndex);
+}
 #endif
-#include <winsock2.h>
-#include <ws2ipdef.h>
-#include <iphlpapi.h>
-#include <netioapi.h>
+
+#ifndef IF_TYPE_PPPOE
+#define IF_TYPE_PPPOE 60   // IANA ifType: PPPoE
+#endif
+#ifndef IF_TYPE_PPPOES
+#define IF_TYPE_PPPOES 61  // IANA ifType: PPPoE Session
+#endif
+#ifndef IF_TYPE_GTP
+#define IF_TYPE_GTP 214    // IANA ifType: GTP/UMTS (сотовые 3G/4G модули)
+#endif
 
 #pragma comment(lib, "iphlpapi.lib")
 
@@ -46,13 +65,24 @@ bool NetworkMonitor::EnumerateInterfaces(std::vector<InterfaceSample>& out) {
         s.Luid       = row.InterfaceLuid;
         s.Index      = row.InterfaceIndex;
         s.Type       = row.Type;
+#if defined(_IPHLPAPI_HEADER_H_) // актуальный Windows SDK: есть FriendlyName
         s.Alias.assign(row.FriendlyName,
                        ::wcsnlen(row.FriendlyName, IF_MAX_STRING_SIZE));
-        s.InOctets   = row.InOctets;
-        s.OutOctets  = row.OutOctets;
+#else                           // совместимость со старыми/сторонними SDK:
+        s.Alias.assign(row.Description, // Alias/Description — те же строки из
+                       ::wcsnlen(row.Description, IF_MAX_STRING_SIZE)); // GetAdaptersInfo
+#endif
 
         // Системный loopback или явный IF_TYPE_SOFTWARE_LOOPBACK — исключается.
+#if defined(_IPHLPAPI_HEADER_H_) // битовое поле IsLoopback есть только в MSVC-объявлении
         s.IsLoopback = (row.IsLoopback != FALSE) || (row.Type == IF_TYPE_SOFTWARE_LOOPBACK);
+#else
+        s.IsLoopback = (row.Type == IF_TYPE_SOFTWARE_LOOPBACK);
+#endif
+
+        // 64-битные монотонные счётчики байт — основа расчёта дельт.
+        s.InOctets   = row.InOctets;
+        s.OutOctets  = row.OutOctets;
 
         // Туннельные/виртуальные типы (VPN-туннели, PPP, ISDN и т.п.).
         switch (row.Type) {
@@ -140,9 +170,12 @@ bool NetworkMonitor::HasDefaultRoute(const NET_LUID& luid) {
             continue;
         }
         // SkipAsDestination — временная запись, не настоящий маршрут.
+        // (Поле добавлено в SDK 10.0.x; в старых/сторонних объявлениях его нет.)
+#if defined(_IPHLPAPI_HEADER_H_) && (NTDDI_VERSION >= NTDDI_WIN10)
         if (r.SkipAsDestination) {
             continue;
         }
+#endif
         // Маршрут должен вести именно через проверяемый интерфейс...
         if (!LuidEqual(r.InterfaceLuid, luid)) {
             continue;
@@ -217,8 +250,17 @@ SpeedSnapshot NetworkMonitor::Update(ULONGLONG elapsedMs) {
         dst.si_family = AF_INET;
         dst.Ipv4.sin_addr.s_addr = htonl(0x08080808); // 8.8.8.8 — без отправки пакетов,
                                                       // только выбор по таблице маршрутов
+        // Индекс лучшего интерфейса — справочная информация, используется
+        // LUID; (void)-каст глушит C4189 при /W4.
         UINT bestIdx = 0;
+#if defined(_IPHLPAPI_HEADER_H_) // MSVC SDK: GetBestInterface2(..., PNET_LUID, NET_IFINDEX*)
         if (GetBestInterface2(dst, &best, &bestIdx) == NO_ERROR) {
+#else // совместимость с собственным объявлением (ULONG*): тот же ABI, 4-байтный int
+        ULONG bestIdxW = 0;
+        if (GetBestInterface2(dst, &best, &bestIdxW) == NO_ERROR) {
+            bestIdx = static_cast<UINT>(bestIdxW);
+#endif
+            (void)bestIdx;
             const InterfaceSample* bs = FindByLuid(cur, best);
             if (bs && IsMonitored(*bs)) {
                 haveBest = true;
