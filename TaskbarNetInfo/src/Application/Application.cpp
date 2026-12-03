@@ -1,8 +1,13 @@
 #include "Application.h"
 #include <stdexcept>
 
-Application::Application() 
-    : m_hWnd(nullptr), m_hInstance(GetModuleHandle(nullptr)), m_hMutex(nullptr) {
+namespace {
+constexpr UINT_PTR kTimerId = 1;
+constexpr UINT     kTimerIntervalMs = 1000; // базовый интервал (Итерация 2)
+}
+
+Application::Application()
+    : m_hWnd(nullptr), m_hInstance(GetModuleHandle(nullptr)), m_lastTickMs(0) {
     m_appName = L"TaskbarNetInfo";
     m_windowClassName = L"TaskbarNetInfoWndClass";
 }
@@ -12,11 +17,18 @@ Application::~Application() {
 }
 
 bool Application::Initialize() {
-    // Защита от запуска нескольких экземпляров
-    m_hMutex = CreateMutexW(nullptr, TRUE, L"Global\\TaskbarNetInfo_SingleInstance_Mutex");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        return false; 
-    }
+    // ЗАЩИТА ОТ ПОВТОРНОГО ЗАПУСКА ОТЛОЖЕНА ДО ИТЕРАЦИИ 5.
+    // CreateMutexW (даже локальный) и FindWindowW блокируются KES без
+    // возможности добавить исключение. Single-instance будет реализован
+    // через файл блокировки в %APPDATA%.
+
+    // Итерация 2: сетевой монитор. Первый снимок формируем сразу, чтобы
+    // первый тик таймера уже дал корректную дельту.
+    m_net = std::make_unique<NetworkMonitor>();
+    ULONGLONG now = 0;
+    QueryInterruptTime(&now);
+    m_lastTickMs = now;
+    m_net->Update(0); // базовый снимок, скорости не выдаются
 
     CreateHiddenWindow();
     SetupTimer();
@@ -51,28 +63,54 @@ void Application::CreateHiddenWindow() {
 }
 
 void Application::SetupTimer() {
-    // Базовый таймер на 1000 мс. В Итерации 2 здесь будут интервалы из настроек.
-    SetTimer(m_hWnd, 1, 1000, nullptr);
+    // Базовый таймер на 1000 мс. В Итерации 3 здесь будут интервалы из настроек.
+    SetTimer(m_hWnd, kTimerId, kTimerIntervalMs, nullptr);
+}
+
+// Тик таймера: измеряем реально прошедшее время (WM_TIMER может запаздывать),
+// получаем дельту трафика и выводим её в отладочный поток.
+// Реальное отображение в трее — Итерация 4.
+void Application::OnTimer() {
+    if (!m_net) {
+        return;
+    }
+
+    ULONGLONG now = 0;
+    QueryInterruptTime(&now);
+    // QueryInterruptTime возвращает 100-нс тики -> миллисекунды.
+    ULONGLONG elapsedMs = (now - m_lastTickMs) / 10000ull;
+    m_lastTickMs = now;
+
+    SpeedSnapshot snap = m_net->Update(elapsedMs);
+
+    std::wstring line = L"TaskbarNetInfo: ";
+    line += NetworkMonitor::FormatSpeeds(snap.DownBps, snap.UpBps);
+    if (snap.HaveActive) {
+        line += L" | iface: " + snap.ActiveName;
+        line += snap.Online ? L" [online]" : L" [no-default-route]";
+    } else {
+        line += L" | no active interface";
+    }
+    line += L" | monitored: " + std::to_wstring(snap.MonitoredCount);
+    line += L"\n";
+
+    OutputDebugStringW(line.c_str());
 }
 
 void Application::Cleanup() {
     if (m_hWnd) {
-        KillTimer(m_hWnd, 1);
+        KillTimer(m_hWnd, kTimerId);
         DestroyWindow(m_hWnd);
         m_hWnd = nullptr;
     }
     UnregisterClassW(m_windowClassName.c_str(), m_hInstance);
-    
-    if (m_hMutex) {
-        ReleaseMutex(m_hMutex);
-        CloseHandle(m_hMutex);
-        m_hMutex = nullptr;
-    }
+
+    m_net.reset();
 }
 
 int Application::Run() {
     if (!Initialize()) {
-        return 1; // Приложение уже запущено, тихий выход
+        return 1; // Ошибка инициализации, тихий выход
     }
 
     MSG msg = {};
@@ -98,8 +136,9 @@ LRESULT CALLBACK Application::WndProc(HWND hWnd, UINT message, WPARAM wParam, LP
     if (pApp) {
         switch (message) {
         case WM_TIMER:
-            // Заглушка для Итерации 2 (сетевой мониторинг)
-            OutputDebugStringW(L"Timer tick\n");
+            if (wParam == kTimerId) {
+                pApp->OnTimer();
+            }
             break;
 
         case WM_DESTROY:
