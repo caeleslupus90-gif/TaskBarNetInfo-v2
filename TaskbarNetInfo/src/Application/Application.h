@@ -32,6 +32,7 @@ private:
     void OnNetworkChanged(bool force);
     void UpdateDisplay();
     void ShowMenu();
+    void CopyToClipboard(const std::wstring& text);
     void ApplySettings();
     void StartTick();
 

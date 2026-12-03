@@ -184,6 +184,32 @@ void Application::ApplySettings() {
     UpdateDisplay();
 }
 
+// Помещает текст в буфер обмена (CF_UNICODETEXT). Пустой текст игнорируется.
+void Application::CopyToClipboard(const std::wstring& text) {
+    if (text.empty()) return;
+
+    // Буфер обмена может быть кратковременно занят другим процессом.
+    bool opened = false;
+    for (int i = 0; i < 5 && !(opened = OpenClipboard(m_display.Hwnd()) != FALSE); ++i) Sleep(20);
+    if (!opened) return;
+
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (mem) {
+        void* dst = GlobalLock(mem);
+        if (dst) {
+            memcpy(dst, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            // При успехе память переходит во владение системы.
+            if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
 void Application::ShowMenu() {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -192,6 +218,11 @@ void Application::ShowMenu() {
     AppendMenuW(menu, MF_STRING | (m_settings.displayEnabled ? MF_CHECKED : 0), IDM_TOGGLE,
                 L"Показывать в панели задач");
     AppendMenuW(menu, MF_STRING, IDM_REFRESH_WAN, L"Обновить WAN IP");
+    // Копирование доступно, только если адрес известен.
+    const std::wstring lan = m_ip.Lan();
+    const std::wstring wan = m_ip.Wan();
+    AppendMenuW(menu, MF_STRING | (lan.empty() ? MF_GRAYED : 0), IDM_COPY_LAN, L"Копировать LAN IP");
+    AppendMenuW(menu, MF_STRING | (wan.empty() ? MF_GRAYED : 0), IDM_COPY_WAN, L"Копировать WAN IP");
     AppendMenuW(menu, MF_STRING | (Settings::IsAutostartEnabled() ? MF_CHECKED : 0), IDM_AUTOSTART,
                 L"Автозапуск Windows");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -218,6 +249,13 @@ void Application::ShowMenu() {
         break;
     case IDM_REFRESH_WAN:
         m_ip.RequestWanRefresh();
+        break;
+    case IDM_COPY_LAN:
+        // Берём актуальное значение, а не то, что было при открытии меню.
+        CopyToClipboard(m_ip.Lan());
+        break;
+    case IDM_COPY_WAN:
+        CopyToClipboard(m_ip.Wan());
         break;
     case IDM_AUTOSTART:
         Settings::SetAutostart(!Settings::IsAutostartEnabled());

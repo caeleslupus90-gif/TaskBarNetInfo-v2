@@ -21,3 +21,5 @@
 #define IDM_REFRESH_WAN     2003
 #define IDM_AUTOSTART       2004
 #define IDM_EXIT            2005
+#define IDM_COPY_LAN        2006
+#define IDM_COPY_WAN        2007
