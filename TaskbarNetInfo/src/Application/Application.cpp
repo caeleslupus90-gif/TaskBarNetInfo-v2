@@ -12,7 +12,7 @@ const wchar_t kMutexName[] = L"Local\\TaskbarNetInfo.SingleInstance";
 const UINT_PTR kTimerTick = 1;
 const UINT_PTR kTimerNet = 2;
 const UINT_PTR kTimerGuard = 3;        // быстрая проверка z-порядка
-const UINT kGuardIntervalMs = 150;
+const UINT kGuardIntervalMs = 30;
 const UINT kNetDebounceMs = 800;       // сеть «дребезжит» несколькими уведомлениями подряд
 const ULONGLONG kLanRecheckMs = 15000; // страховка на случай пропущенных уведомлений
 

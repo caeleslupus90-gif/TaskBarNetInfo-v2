@@ -46,6 +46,9 @@ public:
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject,
+                                      LONG idChild, DWORD thread, DWORD time);
+    static TaskbarDisplay* s_instance; // единственный экземпляр (нужен коллбэку WinEvent)
 
     bool FindTaskbar();
     bool TaskbarUsable(const RECT& tray, const wchar_t*& why) const;
@@ -69,6 +72,9 @@ private:
     HWND m_rebar = nullptr;
     bool m_isWin11 = false;
     bool m_rebarShrunk = false;
+
+    HWINEVENTHOOK m_hookForeground = nullptr;
+    HWINEVENTHOOK m_hookReorder = nullptr;
 
     HDC m_memDC = nullptr;
     HFONT m_font = nullptr;

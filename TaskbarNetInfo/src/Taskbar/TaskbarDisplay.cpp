@@ -3,6 +3,8 @@
 
 #include <algorithm>
 
+TaskbarDisplay* TaskbarDisplay::s_instance = nullptr;
+
 namespace {
 
 const wchar_t kClassName[] = L"TaskbarNetInfoView";
@@ -52,10 +54,28 @@ bool TaskbarDisplay::Create(HINSTANCE inst, HWND owner) {
     if (!m_hwnd) return false;
 
     m_memDC = CreateCompatibleDC(nullptr);
-    return m_memDC != nullptr;
+    if (!m_memDC) return false;
+
+    // Панель задач поднимает себя над другими topmost-окнами при открытии флайаутов
+    // (скрытые значки, миниатюры, меню). Реагируем на смену z-порядка и переднего окна сразу,
+    // а не по таймеру, чтобы текст не мигал. Коллбэки доставляются в наш поток (OUTOFCONTEXT).
+    s_instance = this;
+    m_hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                                       WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    m_hookReorder = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr,
+                                    WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    return true;
+}
+
+void CALLBACK TaskbarDisplay::WinEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    if (s_instance) s_instance->KeepOnTop();
 }
 
 void TaskbarDisplay::Destroy() {
+    if (m_hookForeground) { UnhookWinEvent(m_hookForeground); m_hookForeground = nullptr; }
+    if (m_hookReorder) { UnhookWinEvent(m_hookReorder); m_hookReorder = nullptr; }
+    if (s_instance == this) s_instance = nullptr;
+
     ReleaseRebarSpace();
     if (m_hwnd) {
         DestroyWindow(m_hwnd);
