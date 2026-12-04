@@ -34,15 +34,14 @@ private:
     void ShowMenu();
     void CopyToClipboard(const std::wstring& text);
     void ApplySettings();
-    void UpdateTrayIcon();
-    void RemoveTrayIcon();
+    bool IsCompactMode() const;
     void StartTick();
 
     HINSTANCE m_inst;
     HWND m_hwnd = nullptr;
     HANDLE m_mutex = nullptr;
     bool m_classRegistered = false;
-    bool m_trayIcon = false; // значок в области уведомлений (только когда отображение выключено)
+    ULONGLONG m_peekUntil = 0; // до какого момента компактный значок показывает полную информацию
 
     HANDLE m_notifyIface = nullptr;
     HANDLE m_notifyAddr = nullptr;

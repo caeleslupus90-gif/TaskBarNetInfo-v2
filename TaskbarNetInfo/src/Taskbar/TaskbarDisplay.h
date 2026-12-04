@@ -39,7 +39,9 @@ public:
     void Destroy();
 
     // Вызывать периодически: пересчитывает положение, видимость, DPI и перерисовывает при изменении.
-    void Update(const std::vector<Item>& items, bool enabled);
+    // Пустой items — компактный режим: вместо текста рисуется значок (уровень сигнала) с подсказкой.
+    // clickable — окно реагирует на щелчок (рука вместо стрелки).
+    void Update(const std::vector<Item>& items, bool clickable);
 
     // Быстрая лёгкая проверка z-порядка (вызывать часто, ~каждые 30 мс).
     void KeepOnTop();
@@ -58,6 +60,7 @@ private:
 
     bool FindTaskbar();
     bool EnsureView();
+    void CreateTooltip();
     bool TaskbarUsable(const RECT& tray, const wchar_t*& why) const;
     bool IsFullscreenAppActive(const RECT& tray) const;
     void RebuildFont(UINT dpi);
@@ -74,6 +77,9 @@ private:
     HWND m_owner = nullptr;
     HWND m_host = nullptr;   // скрытое окно верхнего уровня
     HWND m_hwnd = nullptr;   // окно с текстом (дочернее окно панели или popup)
+    HWND m_tip = nullptr;    // подсказка для компактного значка
+    bool m_compact = false;  // сейчас рисуется значок, а не текст
+    bool m_clickable = false;
     UINT m_taskbarCreatedMsg = 0;
     bool m_wantEmbed = true;
     bool m_embedded = false;

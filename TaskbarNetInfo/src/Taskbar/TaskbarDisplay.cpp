@@ -3,6 +3,8 @@
 
 #include <climits>
 
+#include <commctrl.h>
+
 #include <algorithm>
 
 TaskbarDisplay* TaskbarDisplay::s_instance = nullptr;
@@ -10,6 +12,7 @@ TaskbarDisplay* TaskbarDisplay::s_instance = nullptr;
 namespace {
 
 const wchar_t kClassName[] = L"TaskbarNetInfoView";
+const wchar_t kTipText[] = L"Информация о соединении: нажмите, чтобы посмотреть скорость и IP-адрес";
 
 int Scale(int v, UINT dpi) { return MulDiv(v, static_cast<int>(dpi), 96); }
 
@@ -50,6 +53,9 @@ bool TaskbarDisplay::Create(HINSTANCE inst, HWND owner, bool embed) {
     wc.lpszClassName = kClassName;
     if (!RegisterClassExW(&wc)) return false;
 
+    INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_WIN95_CLASSES};
+    InitCommonControlsEx(&icc); // класс подсказок (tooltip)
+
     s_instance = this;
 
     // Скрытое окно верхнего уровня: получает широковещательные сообщения, владеет меню.
@@ -89,6 +95,10 @@ void TaskbarDisplay::Destroy() {
     if (s_instance == this) s_instance = nullptr;
 
     ReleaseRebarSpace();
+    if (m_tip) {
+        if (IsWindow(m_tip)) DestroyWindow(m_tip);
+        m_tip = nullptr;
+    }
     if (m_hwnd) {
         if (IsWindow(m_hwnd)) DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
@@ -130,6 +140,15 @@ LRESULT CALLBACK TaskbarDisplay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         case WM_RBUTTONUP:
             PostMessageW(self->m_owner, WM_APP_MENU, 0, 0);
             return 0;
+        case WM_LBUTTONUP:
+            if (hwnd == self->m_hwnd) PostMessageW(self->m_owner, WM_APP_VIEWCLICK, 0, 0);
+            return 0;
+        case WM_SETCURSOR:
+            if (hwnd == self->m_hwnd && self->m_clickable) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
         default:
@@ -141,9 +160,6 @@ LRESULT CALLBACK TaskbarDisplay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             switch (msg) {
             case WM_ENDSESSION:
                 if (wp) PostMessageW(self->m_owner, WM_CLOSE, 0, 0);
-                return 0;
-            case WM_APP_TRAYICON:
-                PostMessageW(self->m_owner, WM_APP_TRAYICON, wp, lp);
                 return 0;
             case WM_POWERBROADCAST:
                 // После сна сеть меняется без уведомлений — принудительно обновляем.
@@ -214,7 +230,27 @@ bool TaskbarDisplay::EnsureView() {
             return EnsureView();
         }
     }
+    CreateTooltip();
     return true;
+}
+
+// Подсказка привязана к текущему окну; при пересоздании окна создаётся заново.
+void TaskbarDisplay::CreateTooltip() {
+    if (m_tip && IsWindow(m_tip)) DestroyWindow(m_tip);
+    m_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                            m_host, nullptr, m_inst, nullptr);
+    if (!m_tip) return;
+    SetWindowPos(m_tip, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    TOOLINFOW ti = {};
+    ti.cbSize = sizeof(ti);
+    ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND; // подсказка сама следит за мышью над окном
+    ti.hwnd = m_hwnd;
+    ti.uId = reinterpret_cast<UINT_PTR>(m_hwnd);
+    ti.lpszText = const_cast<LPWSTR>(kTipText);
+    SendMessageW(m_tip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+    SendMessageW(m_tip, TTM_SETMAXTIPWIDTH, 0, 320);
 }
 
 // Полноэкранное приложение: окно на переднем плане закрывает весь монитор панели и не имеет
@@ -314,10 +350,10 @@ void TaskbarDisplay::Hide(const wchar_t* why) {
     }
 }
 
-void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
+void TaskbarDisplay::Update(const std::vector<Item>& items, bool clickable) {
     if (!m_host) return;
-    if (!enabled || items.empty() || !FindTaskbar()) {
-        Hide(L"disabled, nothing to show or no taskbar");
+    if (!FindTaskbar()) {
+        Hide(L"no taskbar");
         return;
     }
 
@@ -337,23 +373,35 @@ void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
     if (dpi != m_dpi || !m_font) RebuildFont(dpi);
     if (!m_font) return;
 
-    // Раскладка: две строки, элементы идут по столбцам (↓/↑, затем LAN/WAN).
-    const int n = static_cast<int>(items.size());
-    const int rows = std::min(n, 2);
-    const int cols = (n + 1) / 2;
-    std::vector<int> colW(cols, 0);
-    for (int i = 0; i < n; ++i) {
-        const int w = std::max(TextWidth(items[i].widthRef), TextWidth(items[i].text));
-        colW[i / 2] = std::max(colW[i / 2], w);
-    }
+    m_compact = items.empty();
+    m_clickable = clickable;
+    if (m_tip) SendMessageW(m_tip, TTM_ACTIVATE, m_compact ? TRUE : FALSE, 0);
 
     const int padX = Scale(4, dpi);
     const int padY = Scale(2, dpi);
     const int gap = Scale(12, dpi);
-    int w = padX * 2 + gap * (cols - 1);
-    for (int cw : colW) w += cw;
-    int h = rows * m_lineH + padY * 2;
     const int trayH = tray.bottom - tray.top;
+    std::vector<int> colW;
+    int w, h;
+
+    if (m_compact) {
+        // Значок: четыре столбика разной высоты (как у индикатора уровня сигнала).
+        w = Scale(8, dpi) * 2 + 4 * Scale(3, dpi) + 3 * Scale(2, dpi);
+        h = 2 * m_lineH + padY * 2;
+    } else {
+        // Раскладка: две строки, элементы идут по столбцам (↓/↑, затем LAN/WAN).
+        const int n = static_cast<int>(items.size());
+        const int rows = std::min(n, 2);
+        const int cols = (n + 1) / 2;
+        colW.assign(cols, 0);
+        for (int i = 0; i < n; ++i) {
+            const int cw = std::max(TextWidth(items[i].widthRef), TextWidth(items[i].text));
+            colW[i / 2] = std::max(colW[i / 2], cw);
+        }
+        w = padX * 2 + gap * (cols - 1);
+        for (int cw : colW) w += cw;
+        h = rows * m_lineH + padY * 2;
+    }
     h = std::min(h, trayH);
 
     // Позиция: слева от области уведомлений, по центру панели по вертикали (экранные координаты).
@@ -381,7 +429,7 @@ void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
     // Перерисовываем только при изменении содержимого/размера (без мерцания).
     std::wstring sig;
     for (const auto& it : items) sig += it.text + L'\n';
-    sig += std::to_wstring(w) + L',' + std::to_wstring(h) + L',' + std::to_wstring(dpi) + (light ? L"L" : L"D");
+    sig += std::to_wstring(w) + L',' + std::to_wstring(h) + L',' + std::to_wstring(dpi) + (light ? L"L" : L"D") + (m_compact ? L"C" : L"T");
 
     if (sig != m_signature) {
         Render(items, colW, w, h, light);
@@ -420,19 +468,36 @@ void TaskbarDisplay::Render(const std::vector<Item>& items, const std::vector<in
     SetBkMode(m_memDC, TRANSPARENT);
     SetTextColor(m_memDC, RGB(255, 255, 255));
 
-    const int padX = Scale(4, m_dpi);
-    const int padY = Scale(2, m_dpi);
-    const int gap = Scale(12, m_dpi);
-    std::vector<int> colX(colW.size());
-    int cx = padX;
-    for (size_t c = 0; c < colW.size(); ++c) {
-        colX[c] = cx;
-        cx += colW[c] + gap;
-    }
-    for (size_t i = 0; i < items.size(); ++i) {
-        RECT rc = {colX[i / 2], padY + static_cast<int>(i % 2) * m_lineH, colX[i / 2] + colW[i / 2] + gap,
-                   padY + static_cast<int>(i % 2 + 1) * m_lineH};
-        DrawTextW(m_memDC, items[i].text.c_str(), -1, &rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+    if (items.empty()) {
+        // Компактный значок: столбики по возрастанию высоты, прижаты к нижней линии.
+        const int barW = Scale(3, m_dpi), barGap = Scale(2, m_dpi);
+        const int iconW = 4 * barW + 3 * barGap;
+        const int iconH = std::min(h - 2 * Scale(2, m_dpi), Scale(16, m_dpi));
+        const int x0 = (w - iconW) / 2;
+        const int bottom = (h + iconH) / 2;
+        HBRUSH white = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+        for (int i = 0; i < 4; ++i) {
+            const int bh = std::max(barW, iconH * (i + 1) / 4);
+            const int left = x0 + i * (barW + barGap);
+            RECT bar = {left, bottom - bh, left + barW, bottom};
+            FillRect(m_memDC, &bar, white);
+        }
+    } else {
+        const int padX = Scale(4, m_dpi);
+        const int padY = Scale(2, m_dpi);
+        const int gap = Scale(12, m_dpi);
+        std::vector<int> colX(colW.size());
+        int cx = padX;
+        for (size_t c = 0; c < colW.size(); ++c) {
+            colX[c] = cx;
+            cx += colW[c] + gap;
+        }
+        for (size_t i = 0; i < items.size(); ++i) {
+            RECT rc = {colX[i / 2], padY + static_cast<int>(i % 2) * m_lineH, colX[i / 2] + colW[i / 2] + gap,
+                       padY + static_cast<int>(i % 2 + 1) * m_lineH};
+            DrawTextW(m_memDC, items[i].text.c_str(), -1, &rc, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+        }
+
     }
 
     // 2) Покрытие → premultiplied ARGB цвета текста (светлого или тёмного — по теме панели).

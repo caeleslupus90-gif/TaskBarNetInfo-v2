@@ -8,7 +8,6 @@ struct Settings {
     bool showUp = true;
     bool showLan = true;
     bool showWan = true;
-    bool displayEnabled = true;   // пункт меню «Показывать в панели задач»
 
     int statsIntervalMs = 1000;   // 500..10000
     int wanIntervalSec = 300;     // 60..86400

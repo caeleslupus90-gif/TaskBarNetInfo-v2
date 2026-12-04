@@ -52,7 +52,6 @@ void Settings::Load() {
     showUp = ReadBool(ini, L"ShowUpload", true);
     showLan = ReadBool(ini, L"ShowLanIp", true);
     showWan = ReadBool(ini, L"ShowWanIp", true);
-    displayEnabled = ReadBool(ini, L"DisplayEnabled", true);
     statsIntervalMs = ReadClamped(ini, L"StatsIntervalMs", 1000, 500, 10000);
     wanIntervalSec = ReadClamped(ini, L"WanIntervalSec", 300, 60, 86400);
     speedUnits = ReadClamped(ini, L"SpeedUnits", 0, 0, 1);
@@ -70,7 +69,6 @@ bool Settings::Save() const {
     ok &= WriteInt(ini, L"ShowUpload", showUp);
     ok &= WriteInt(ini, L"ShowLanIp", showLan);
     ok &= WriteInt(ini, L"ShowWanIp", showWan);
-    ok &= WriteInt(ini, L"DisplayEnabled", displayEnabled);
     ok &= WriteInt(ini, L"StatsIntervalMs", statsIntervalMs);
     ok &= WriteInt(ini, L"WanIntervalSec", wanIntervalSec);
     ok &= WriteInt(ini, L"SpeedUnits", speedUnits);

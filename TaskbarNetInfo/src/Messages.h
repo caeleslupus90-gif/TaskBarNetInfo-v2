@@ -8,6 +8,5 @@ enum AppMessage : UINT {
     WM_APP_WAN            = WM_APP + 2, // WAN IP изменился (из рабочего потока)
     WM_APP_MENU           = WM_APP + 3, // ПКМ по отображению
     WM_APP_TASKBARCREATED = WM_APP + 4, // Explorer перезапущен
-    WM_APP_ACTIVATE       = WM_APP + 5, // повторный запуск: включить отображение
-    WM_APP_TRAYICON       = WM_APP + 6, // сообщение значка в области уведомлений (lParam — мышь)
+    WM_APP_VIEWCLICK      = WM_APP + 5, // щелчок левой кнопкой по отображению
 };

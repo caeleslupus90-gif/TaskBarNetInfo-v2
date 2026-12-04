@@ -4,8 +4,6 @@
 #include "../Settings/SettingsDialog.h"
 #include "../resource.h"
 
-#include <shellapi.h>
-
 namespace {
 
 const wchar_t kClassName[] = L"TaskbarNetInfoWndClass";
@@ -17,6 +15,7 @@ const UINT_PTR kTimerGuard = 3;        // быстрая проверка z-по
 const UINT kGuardIntervalMs = 30;
 const UINT kNetDebounceMs = 800;       // сеть «дребезжит» несколькими уведомлениями подряд
 const ULONGLONG kLanRecheckMs = 15000; // страховка на случай пропущенных уведомлений
+const ULONGLONG kPeekMs = 10000;       // сколько компактный значок показывает полную информацию
 
 // Скорость в удобных единицах: до 999.x в текущей, дальше — следующая.
 std::wstring FormatSpeed(double bytesPerSec, bool bits) {
@@ -56,14 +55,11 @@ Application::~Application() {
 
 // ---------------------------------------------------------------------------
 bool Application::Initialize() {
-    // Один экземпляр на сеанс. Повторный запуск включает отображение (если оно было
-    // выключено через меню — иначе вернуть его было бы нечем: значка в трее нет).
+    // Один экземпляр на сеанс.
     m_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
     if (!m_mutex) return false;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND other = FindWindowExW(HWND_MESSAGE, nullptr, kClassName, nullptr);
-        if (other) PostMessageW(other, WM_APP_ACTIVATE, 0, 0);
-        return false;
+        return false; // уже запущен
     }
 
     m_settings.Load();
@@ -81,8 +77,6 @@ bool Application::Initialize() {
     if (!m_hwnd) return false;
 
     if (!m_display.Create(m_inst, m_hwnd, m_settings.displayMode == 0)) return false;
-
-    UpdateTrayIcon();
 
     m_ip.RefreshLan();
     m_ip.Start(m_hwnd, m_settings.wanIntervalSec, m_settings.wanUrls);
@@ -109,7 +103,6 @@ void Application::Cleanup() {
     if (m_notifyAddr) { CancelMibChangeNotify2(m_notifyAddr); m_notifyAddr = nullptr; }
 
     m_ip.Stop();
-    RemoveTrayIcon();
     m_display.Destroy(); // возвращает панель задач в исходное состояние (Windows 10)
 
     if (m_hwnd) {
@@ -165,61 +158,39 @@ void Application::OnNetworkChanged(bool force) {
     UpdateDisplay();
 }
 
+// Все четыре показателя сняты в настройках — компактный режим: в панели значок, щелчок по которому
+// на 10 секунд показывает всю информацию (повторный щелчок сворачивает).
+bool Application::IsCompactMode() const {
+    return !m_settings.showDown && !m_settings.showUp && !m_settings.showLan && !m_settings.showWan;
+}
+
 void Application::UpdateDisplay() {
-    std::vector<TaskbarDisplay::Item> items;
+    const bool compact = IsCompactMode();
+    if (m_peekUntil && GetTickCount64() >= m_peekUntil) m_peekUntil = 0;
+    const bool peek = compact && m_peekUntil != 0;
     const bool bits = m_settings.speedUnits == 1;
 
-    if (m_settings.showDown) {
+    std::vector<TaskbarDisplay::Item> items;
+    if (m_settings.showDown || peek) {
         items.push_back({L"\u2193 " + FormatSpeed(m_net.DownloadBytesPerSec(), bits), L"\u2193 999.99 MB/s"});
     }
-    if (m_settings.showUp) {
+    if (m_settings.showUp || peek) {
         items.push_back({L"\u2191 " + FormatSpeed(m_net.UploadBytesPerSec(), bits), L"\u2191 999.99 MB/s"});
     }
-    if (m_settings.showLan) {
+    if (m_settings.showLan || peek) {
         items.push_back({L"LAN " + (m_ip.Lan().empty() ? std::wstring(L"--") : m_ip.Lan()),
                          L"LAN 255.255.255.255"});
     }
-    if (m_settings.showWan) {
+    if (m_settings.showWan || peek) {
         const std::wstring wan = m_ip.Wan();
         items.push_back({L"WAN " + (wan.empty() ? std::wstring(L"--") : wan), L"WAN 255.255.255.255"});
     }
-    m_display.Update(items, m_settings.displayEnabled);
-}
-
-// Значок в области уведомлений нужен только когда отображение выключено: иначе вернуть его
-// было бы нечем (в обычном режиме значка нет). Включённое отображение значок убирает.
-void Application::UpdateTrayIcon() {
-    NOTIFYICONDATAW nid = {};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = m_display.MenuOwner();
-    nid.uID = 1;
-
-    if (!m_settings.displayEnabled) {
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_APP_TRAYICON;
-        nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wcscpy_s(nid.szTip, L"TaskbarNetInfo: отображение выключено. Нажмите, чтобы включить.");
-        if (m_trayIcon) {
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
-        } else {
-            m_trayIcon = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
-        }
-    } else {
-        RemoveTrayIcon();
-    }
-}
-
-void Application::RemoveTrayIcon() {
-    if (!m_trayIcon) return;
-    NOTIFYICONDATAW nid = {};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = m_display.MenuOwner();
-    nid.uID = 1;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
-    m_trayIcon = false;
+    // Пустой список — значок; щелчок имеет смысл только в компактном режиме.
+    m_display.Update(items, compact);
 }
 
 void Application::ApplySettings() {
+    m_peekUntil = 0;
     m_settings.Save();
     m_ip.Configure(m_settings.wanIntervalSec, m_settings.wanUrls);
     StartTick();
@@ -257,8 +228,6 @@ void Application::ShowMenu() {
     if (!menu) return;
 
     AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"Настройки…");
-    AppendMenuW(menu, MF_STRING | (m_settings.displayEnabled ? MF_CHECKED : 0), IDM_TOGGLE,
-                L"Показывать в панели задач");
     AppendMenuW(menu, MF_STRING, IDM_REFRESH_WAN, L"Обновить WAN IP");
     // Копирование доступно, только если адрес известен.
     const std::wstring lan = m_ip.Lan();
@@ -283,12 +252,6 @@ void Application::ShowMenu() {
     switch (cmd) {
     case IDM_SETTINGS:
         if (ShowSettingsDialog(m_inst, owner, m_settings)) ApplySettings();
-        break;
-    case IDM_TOGGLE:
-        m_settings.displayEnabled = !m_settings.displayEnabled;
-        m_settings.Save();
-        UpdateTrayIcon();
-        UpdateDisplay();
         break;
     case IDM_REFRESH_WAN:
         m_ip.RequestWanRefresh();
@@ -351,29 +314,14 @@ LRESULT CALLBACK Application::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_APP_TASKBARCREATED:
             self->m_display.Reattach();
-            self->m_trayIcon = false; // значок исчез вместе со старым Explorer
-            self->UpdateTrayIcon();
             self->UpdateDisplay();
             return 0;
 
-        case WM_APP_TRAYICON:
-            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
-                self->m_settings.displayEnabled = true;
-                self->m_settings.Save();
-                self->UpdateTrayIcon();
+        case WM_APP_VIEWCLICK:
+            if (self->IsCompactMode()) {
+                self->m_peekUntil = self->m_peekUntil ? 0 : GetTickCount64() + kPeekMs;
                 self->UpdateDisplay();
-            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
-                self->ShowMenu();
             }
-            return 0;
-
-        case WM_APP_ACTIVATE:
-            if (!self->m_settings.displayEnabled) {
-                self->m_settings.displayEnabled = true;
-                self->m_settings.Save();
-                self->UpdateTrayIcon();
-            }
-            self->UpdateDisplay();
             return 0;
 
         case WM_DESTROY:

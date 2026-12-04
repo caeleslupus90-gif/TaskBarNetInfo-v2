@@ -23,6 +23,7 @@ void InitDialog(HWND dlg, DialogState* st) {
 
     SetWindowTextW(dlg, L"TaskbarNetInfo — настройки");
     SetDlgItemTextW(dlg, IDC_GROUP_SHOW, L"Показывать");
+    SetDlgItemTextW(dlg, IDC_HINT, L"Если ничего не выбрано, вместо текста показывается компактный значок. Щелчок по нему на 10 секунд показывает всю информацию.");
     SetDlgItemTextW(dlg, IDC_SHOW_DOWN, L"Download");
     SetDlgItemTextW(dlg, IDC_SHOW_UP, L"Upload");
     SetDlgItemTextW(dlg, IDC_SHOW_LAN, L"LAN IP");
