@@ -4,6 +4,8 @@
 #include "../Settings/SettingsDialog.h"
 #include "../resource.h"
 
+#include <shellapi.h>
+
 namespace {
 
 const wchar_t kClassName[] = L"TaskbarNetInfoWndClass";
@@ -80,6 +82,8 @@ bool Application::Initialize() {
 
     if (!m_display.Create(m_inst, m_hwnd, m_settings.displayMode == 0)) return false;
 
+    UpdateTrayIcon();
+
     m_ip.RefreshLan();
     m_ip.Start(m_hwnd, m_settings.wanIntervalSec, m_settings.wanUrls);
     m_nextLanCheck = GetTickCount64() + kLanRecheckMs;
@@ -105,6 +109,7 @@ void Application::Cleanup() {
     if (m_notifyAddr) { CancelMibChangeNotify2(m_notifyAddr); m_notifyAddr = nullptr; }
 
     m_ip.Stop();
+    RemoveTrayIcon();
     m_display.Destroy(); // возвращает панель задач в исходное состояние (Windows 10)
 
     if (m_hwnd) {
@@ -181,6 +186,39 @@ void Application::UpdateDisplay() {
     m_display.Update(items, m_settings.displayEnabled);
 }
 
+// Значок в области уведомлений нужен только когда отображение выключено: иначе вернуть его
+// было бы нечем (в обычном режиме значка нет). Включённое отображение значок убирает.
+void Application::UpdateTrayIcon() {
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = m_display.MenuOwner();
+    nid.uID = 1;
+
+    if (!m_settings.displayEnabled) {
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAYICON;
+        nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        wcscpy_s(nid.szTip, L"TaskbarNetInfo: отображение выключено. Нажмите, чтобы включить.");
+        if (m_trayIcon) {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        } else {
+            m_trayIcon = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+        }
+    } else {
+        RemoveTrayIcon();
+    }
+}
+
+void Application::RemoveTrayIcon() {
+    if (!m_trayIcon) return;
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = m_display.MenuOwner();
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    m_trayIcon = false;
+}
+
 void Application::ApplySettings() {
     m_settings.Save();
     m_ip.Configure(m_settings.wanIntervalSec, m_settings.wanUrls);
@@ -249,6 +287,7 @@ void Application::ShowMenu() {
     case IDM_TOGGLE:
         m_settings.displayEnabled = !m_settings.displayEnabled;
         m_settings.Save();
+        UpdateTrayIcon();
         UpdateDisplay();
         break;
     case IDM_REFRESH_WAN:
@@ -312,13 +351,27 @@ LRESULT CALLBACK Application::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_APP_TASKBARCREATED:
             self->m_display.Reattach();
+            self->m_trayIcon = false; // значок исчез вместе со старым Explorer
+            self->UpdateTrayIcon();
             self->UpdateDisplay();
+            return 0;
+
+        case WM_APP_TRAYICON:
+            if (lp == WM_LBUTTONUP || lp == WM_LBUTTONDBLCLK) {
+                self->m_settings.displayEnabled = true;
+                self->m_settings.Save();
+                self->UpdateTrayIcon();
+                self->UpdateDisplay();
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                self->ShowMenu();
+            }
             return 0;
 
         case WM_APP_ACTIVATE:
             if (!self->m_settings.displayEnabled) {
                 self->m_settings.displayEnabled = true;
                 self->m_settings.Save();
+                self->UpdateTrayIcon();
             }
             self->UpdateDisplay();
             return 0;

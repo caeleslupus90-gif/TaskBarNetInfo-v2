@@ -142,6 +142,9 @@ LRESULT CALLBACK TaskbarDisplay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             case WM_ENDSESSION:
                 if (wp) PostMessageW(self->m_owner, WM_CLOSE, 0, 0);
                 return 0;
+            case WM_APP_TRAYICON:
+                PostMessageW(self->m_owner, WM_APP_TRAYICON, wp, lp);
+                return 0;
             case WM_POWERBROADCAST:
                 // После сна сеть меняется без уведомлений — принудительно обновляем.
                 if (wp == PBT_APMRESUMEAUTOMATIC) PostMessageW(self->m_owner, WM_APP_NETCHANGE, 1, 0);
