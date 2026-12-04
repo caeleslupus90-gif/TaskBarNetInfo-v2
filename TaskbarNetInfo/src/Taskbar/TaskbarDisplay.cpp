@@ -1,6 +1,8 @@
 #include "TaskbarDisplay.h"
 #include "../Messages.h"
 
+#include <dwmapi.h>
+
 #include <algorithm>
 
 TaskbarDisplay* TaskbarDisplay::s_instance = nullptr;
@@ -52,6 +54,11 @@ bool TaskbarDisplay::Create(HINSTANCE inst, HWND owner) {
                              kClassName, L"TaskbarNetInfo", WS_POPUP, 0, 0, 1, 1,
                              nullptr, nullptr, inst, this);
     if (!m_hwnd) return false;
+
+    // Aero Peek (наведение на миниатюру) скрывает все окна, кроме просматриваемого, — вместе
+    // с нашим. Исключаем окно из Peek, чтобы текст оставался на месте. Ошибка не критична.
+    const BOOL excluded = TRUE;
+    DwmSetWindowAttribute(m_hwnd, DWMWA_EXCLUDED_FROM_PEEK, &excluded, sizeof(excluded));
 
     m_memDC = CreateCompatibleDC(nullptr);
     if (!m_memDC) return false;
