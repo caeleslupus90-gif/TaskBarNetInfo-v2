@@ -78,7 +78,7 @@ bool Application::Initialize() {
     m_hwnd = CreateWindowExW(0, kClassName, L"TaskbarNetInfo", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, m_inst, this);
     if (!m_hwnd) return false;
 
-    if (!m_display.Create(m_inst, m_hwnd)) return false;
+    if (!m_display.Create(m_inst, m_hwnd, m_settings.displayMode == 0)) return false;
 
     m_ip.RefreshLan();
     m_ip.Start(m_hwnd, m_settings.wanIntervalSec, m_settings.wanUrls);
@@ -194,7 +194,7 @@ void Application::CopyToClipboard(const std::wstring& text) {
 
     // Буфер обмена может быть кратковременно занят другим процессом.
     bool opened = false;
-    for (int i = 0; i < 5 && !(opened = OpenClipboard(m_display.Hwnd()) != FALSE); ++i) Sleep(20);
+    for (int i = 0; i < 5 && !(opened = OpenClipboard(m_display.MenuOwner()) != FALSE); ++i) Sleep(20);
     if (!opened) return;
 
     EmptyClipboard();
@@ -234,7 +234,7 @@ void Application::ShowMenu() {
 
     POINT pt = {};
     GetCursorPos(&pt);
-    const HWND owner = m_display.Hwnd();
+    const HWND owner = m_display.MenuOwner();
     SetForegroundWindow(owner); // иначе меню не закроется щелчком снаружи
     const UINT cmd = static_cast<UINT>(TrackPopupMenu(
         menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RIGHTALIGN,

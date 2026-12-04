@@ -7,15 +7,22 @@
 
 // Отображение показателей рядом с областью уведомлений панели задач.
 //
-// Механизм (одинаков для Windows 10 и 11): небольшое слой-окно (layered, per-pixel alpha)
-// верхнего уровня без кнопки на панели задач, расположенное в панели слева от области
-// уведомлений. Только документированные API: никаких SetParent в Shell_TrayWnd и
-// хуков в Explorer. Почему так: панель задач Windows 11 построена на XAML и не
-// поддерживает размещение чужих дочерних окон, поведение зависит от сборки.
-// Платой за это становятся проверки видимости (полноэкранные приложения,
-// автоскрытие панели) и z-порядка — они выполняются при каждом обновлении.
-// На Windows 10 дополнительно сдвигается правая граница ReBarWindow32, чтобы
-// кнопки приложений не оказывались под текстом; при скрытии/выходе граница возвращается.
+// Окно показа — слой-окно (layered, попиксельная прозрачность) без кнопки на панели.
+// Два режима размещения:
+//  - «встроенный» (по умолчанию): окно становится дочерним окном Shell_TrayWnd. Оно
+//    принадлежит панели, поэтому не конкурирует с ней по z-порядку и не скрывается при
+//    флайаутах, миниатюрах и Aero Peek (Peek скрывает все чужие окна верхнего уровня, в том
+//    числе topmost). Это единственная «недокументированная» часть: Microsoft не описывает
+//    размещение чужих дочерних окон в панели, но так работают многие утилиты, в том числе
+//    TrafficMonitor. Если SetParent не удался — автоматический переход в режим наложения.
+//  - «наложение» (DisplayMode=1 в INI): topmost-окно верхнего уровня поверх панели; только
+//    документированные API, но Peek его скрывает, а z-порядок приходится постоянно
+//    возвращать (хуки WinEvent + быстрый таймер).
+// Перезапуск Explorer уничтожает дочернее окно вместе с панелью — оно создаётся заново.
+// Отдельное скрытое окно верхнего уровня (host) принимает широковещательные сообщения
+// (TaskbarCreated, сон/пробуждение, завершение сеанса) и служит владельцем меню и диалогов.
+// На Windows 10 дополнительно сдвигается правая граница ReBarWindow32, чтобы кнопки
+// приложений не оказывались под текстом; при скрытии/выходе граница возвращается.
 class TaskbarDisplay {
 public:
     struct Item {
@@ -28,21 +35,20 @@ public:
     TaskbarDisplay(const TaskbarDisplay&) = delete;
     TaskbarDisplay& operator=(const TaskbarDisplay&) = delete;
 
-    bool Create(HINSTANCE inst, HWND owner);
+    bool Create(HINSTANCE inst, HWND owner, bool embed);
     void Destroy();
 
     // Вызывать периодически: пересчитывает положение, видимость, DPI и перерисовывает при изменении.
     void Update(const std::vector<Item>& items, bool enabled);
 
-    // Быстрая лёгкая проверка z-порядка (вызывать часто, ~каждые 150 мс): панель задач
-    // поднимает себя над другими topmost-окнами при открытии флайаутов и меню — окно
-    // нужно сразу вернуть наверх, не дожидаясь обычного обновления.
+    // Быстрая лёгкая проверка z-порядка (вызывать часто, ~каждые 30 мс).
     void KeepOnTop();
 
     // Explorer перезапущен: забыть найденные окна панели.
     void Reattach();
 
-    HWND Hwnd() const { return m_hwnd; }
+    // Невидимое окно верхнего уровня: владелец контекстного меню, диалогов и буфера обмена.
+    HWND MenuOwner() const { return m_host; }
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -51,21 +57,26 @@ private:
     static TaskbarDisplay* s_instance; // единственный экземпляр (нужен коллбэку WinEvent)
 
     bool FindTaskbar();
+    bool EnsureView();
     bool TaskbarUsable(const RECT& tray, const wchar_t*& why) const;
     bool IsFullscreenAppActive(const RECT& tray) const;
     void RebuildFont(UINT dpi);
     int TextWidth(const std::wstring& s) const;
-    void Render(const std::vector<Item>& items, const std::vector<int>& colW, int w, int h,
-                int x, int y, bool light);
+    void Render(const std::vector<Item>& items, const std::vector<int>& colW, int w, int h, bool light);
     void EnsureAboveTaskbar();
     void ReserveRebarSpace(int ourLeft);
     void ReleaseRebarSpace();
+    void InstallHooks();
+    void RemoveHooks();
     void Hide(const wchar_t* why);
 
     HINSTANCE m_inst = nullptr;
     HWND m_owner = nullptr;
-    HWND m_hwnd = nullptr;
+    HWND m_host = nullptr;   // скрытое окно верхнего уровня
+    HWND m_hwnd = nullptr;   // окно с текстом (дочернее окно панели или popup)
     UINT m_taskbarCreatedMsg = 0;
+    bool m_wantEmbed = true;
+    bool m_embedded = false;
 
     HWND m_tray = nullptr;
     HWND m_notify = nullptr;
@@ -83,5 +94,6 @@ private:
     int m_lineH = 0;
 
     bool m_shown = false;
-    std::wstring m_signature; // последнее нарисованное состояние
+    int m_px = 0, m_py = 0, m_w = 0, m_h = 0; // последняя применённая геометрия окна
+    std::wstring m_signature;                 // последнее нарисованное содержимое
 };

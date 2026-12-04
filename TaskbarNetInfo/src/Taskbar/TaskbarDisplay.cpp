@@ -1,7 +1,7 @@
 #include "TaskbarDisplay.h"
 #include "../Messages.h"
 
-#include <dwmapi.h>
+#include <climits>
 
 #include <algorithm>
 
@@ -35,9 +35,10 @@ bool IsWindows11() {
 } // namespace
 
 // ---------------------------------------------------------------------------
-bool TaskbarDisplay::Create(HINSTANCE inst, HWND owner) {
+bool TaskbarDisplay::Create(HINSTANCE inst, HWND owner, bool embed) {
     m_inst = inst;
     m_owner = owner;
+    m_wantEmbed = embed;
     m_isWin11 = IsWindows11();
     m_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -49,29 +50,34 @@ bool TaskbarDisplay::Create(HINSTANCE inst, HWND owner) {
     wc.lpszClassName = kClassName;
     if (!RegisterClassExW(&wc)) return false;
 
-    // TOOLWINDOW — без кнопки на панели задач и в Alt+Tab; NOACTIVATE — не отбирает фокус.
-    m_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                             kClassName, L"TaskbarNetInfo", WS_POPUP, 0, 0, 1, 1,
-                             nullptr, nullptr, inst, this);
-    if (!m_hwnd) return false;
+    s_instance = this;
 
-    // Aero Peek (наведение на миниатюру) скрывает все окна, кроме просматриваемого, — вместе
-    // с нашим. Исключаем окно из Peek, чтобы текст оставался на месте. Ошибка не критична.
-    const BOOL excluded = TRUE;
-    DwmSetWindowAttribute(m_hwnd, DWMWA_EXCLUDED_FROM_PEEK, &excluded, sizeof(excluded));
+    // Скрытое окно верхнего уровня: получает широковещательные сообщения, владеет меню.
+    m_host = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, L"TaskbarNetInfo", WS_POPUP, 0, 0, 0, 0,
+                             nullptr, nullptr, inst, this);
+    if (!m_host) return false;
 
     m_memDC = CreateCompatibleDC(nullptr);
     if (!m_memDC) return false;
 
-    // Панель задач поднимает себя над другими topmost-окнами при открытии флайаутов
-    // (скрытые значки, миниатюры, меню). Реагируем на смену z-порядка и переднего окна сразу,
-    // а не по таймеру, чтобы текст не мигал. Коллбэки доставляются в наш поток (OUTOFCONTEXT).
-    s_instance = this;
+    if (!m_wantEmbed) InstallHooks();
+    return true; // само окно с текстом создаётся при первом Update, когда панель найдена
+}
+
+void TaskbarDisplay::InstallHooks() {
+    if (m_hookForeground) return;
+    // В режиме наложения панель задач поднимает себя над нашим окном при открытии флайаутов
+    // и миниатюр. Реагируем на смену z-порядка и переднего окна сразу, а не по таймеру,
+    // чтобы текст не мигал. Коллбэки доставляются в наш поток (OUTOFCONTEXT).
     m_hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                                        WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     m_hookReorder = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr,
                                     WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    return true;
+}
+
+void TaskbarDisplay::RemoveHooks() {
+    if (m_hookForeground) { UnhookWinEvent(m_hookForeground); m_hookForeground = nullptr; }
+    if (m_hookReorder) { UnhookWinEvent(m_hookReorder); m_hookReorder = nullptr; }
 }
 
 void CALLBACK TaskbarDisplay::WinEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
@@ -79,14 +85,17 @@ void CALLBACK TaskbarDisplay::WinEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LON
 }
 
 void TaskbarDisplay::Destroy() {
-    if (m_hookForeground) { UnhookWinEvent(m_hookForeground); m_hookForeground = nullptr; }
-    if (m_hookReorder) { UnhookWinEvent(m_hookReorder); m_hookReorder = nullptr; }
+    RemoveHooks();
     if (s_instance == this) s_instance = nullptr;
 
     ReleaseRebarSpace();
     if (m_hwnd) {
-        DestroyWindow(m_hwnd);
+        if (IsWindow(m_hwnd)) DestroyWindow(m_hwnd);
         m_hwnd = nullptr;
+    }
+    if (m_host) {
+        DestroyWindow(m_host);
+        m_host = nullptr;
         UnregisterClassW(kClassName, m_inst);
     }
     if (m_memDC) {
@@ -123,20 +132,28 @@ LRESULT CALLBACK TaskbarDisplay::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             return 0;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
-        case WM_ENDSESSION:
-            if (wp) PostMessageW(self->m_owner, WM_CLOSE, 0, 0);
-            return 0;
-        case WM_POWERBROADCAST:
-            // После сна сеть меняется без уведомлений — принудительно обновляем.
-            if (wp == PBT_APMRESUMEAUTOMATIC) PostMessageW(self->m_owner, WM_APP_NETCHANGE, 1, 0);
-            return TRUE;
         default:
-            // Перезапуск Explorer: рассылается только окнам верхнего уровня.
-            if (self->m_taskbarCreatedMsg && msg == self->m_taskbarCreatedMsg) {
-                PostMessageW(self->m_owner, WM_APP_TASKBARCREATED, 0, 0);
-                return 0;
-            }
             break;
+        }
+
+        // Широковещательные сообщения приходят только окнам верхнего уровня; обрабатываем в host.
+        if (hwnd == self->m_host) {
+            switch (msg) {
+            case WM_ENDSESSION:
+                if (wp) PostMessageW(self->m_owner, WM_CLOSE, 0, 0);
+                return 0;
+            case WM_POWERBROADCAST:
+                // После сна сеть меняется без уведомлений — принудительно обновляем.
+                if (wp == PBT_APMRESUMEAUTOMATIC) PostMessageW(self->m_owner, WM_APP_NETCHANGE, 1, 0);
+                return TRUE;
+            default:
+                // Перезапуск Explorer.
+                if (self->m_taskbarCreatedMsg && msg == self->m_taskbarCreatedMsg) {
+                    PostMessageW(self->m_owner, WM_APP_TASKBARCREATED, 0, 0);
+                    return 0;
+                }
+                break;
+            }
         }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -155,10 +172,51 @@ bool TaskbarDisplay::FindTaskbar() {
     return true;
 }
 
+// Создаёт (или пересоздаёт) окно с текстом в нужном режиме.
+bool TaskbarDisplay::EnsureView() {
+    // Explorer перезапущен: дочернее окно уничтожено вместе со старой панелью.
+    if (m_hwnd && !IsWindow(m_hwnd)) m_hwnd = nullptr;
+    // Панель пересоздана, а окно ещё живо (не должно происходить, но проверяем).
+    if (m_hwnd && m_embedded && GetParent(m_hwnd) != m_tray) {
+        DestroyWindow(m_hwnd);
+        m_hwnd = nullptr;
+    }
+    if (m_hwnd) return true;
+
+    m_shown = false;
+    m_signature.clear();
+    m_px = m_py = m_w = m_h = INT_MIN;
+    m_embedded = false;
+
+    const DWORD ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (m_wantEmbed ? 0 : WS_EX_TOPMOST);
+    m_hwnd = CreateWindowExW(ex, kClassName, L"TaskbarNetInfo", WS_POPUP, 0, 0, 1, 1,
+                             nullptr, nullptr, m_inst, this);
+    if (!m_hwnd) return false;
+
+    if (m_wantEmbed) {
+        // Порядок из документации SetParent: сначала стиль WS_CHILD вместо WS_POPUP, потом SetParent.
+        const LONG_PTR style = GetWindowLongPtrW(m_hwnd, GWL_STYLE);
+        SetWindowLongPtrW(m_hwnd, GWL_STYLE, (style & ~static_cast<LONG_PTR>(WS_POPUP)) | WS_CHILD | WS_CLIPSIBLINGS);
+        SetParent(m_hwnd, m_tray);
+
+        if (GetParent(m_hwnd) == m_tray) {
+            m_embedded = true;
+            SetWindowPos(m_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            // Встроить не удалось — работаем в режиме наложения.
+            DestroyWindow(m_hwnd);
+            m_hwnd = nullptr;
+            m_wantEmbed = false;
+            InstallHooks();
+            return EnsureView();
+        }
+    }
+    return true;
+}
+
 // Полноэкранное приложение: окно на переднем плане закрывает весь монитор панели и не имеет
 // заголовка (развёрнутое обычное окно заголовок имеет). Окна Explorer (флайауты панели,
-// скрытые значки, меню, рабочий стол) и наши собственные игнорируются: иначе при их открытии
-// панель задач считалась бы «закрытой полноэкранным приложением» и текст пропадал.
+// скрытые значки, меню, рабочий стол) и наши собственные игнорируются.
 bool TaskbarDisplay::IsFullscreenAppActive(const RECT& tray) const {
     HWND fg = GetForegroundWindow();
     if (!fg) return false;
@@ -241,20 +299,20 @@ int TaskbarDisplay::TextWidth(const std::wstring& s) const {
 // ---------------------------------------------------------------------------
 void TaskbarDisplay::Hide(const wchar_t* why) {
     ReleaseRebarSpace();
-    if (m_shown) {
+    if (m_shown && m_hwnd) {
 #ifdef _DEBUG
         OutputDebugStringW((std::wstring(L"TaskbarNetInfo: hide - ") + why + L"\n").c_str());
 #else
         (void)why;
 #endif
-        ShowWindow(m_hwnd, SW_HIDE);
+        if (IsWindow(m_hwnd)) ShowWindow(m_hwnd, SW_HIDE);
         m_shown = false;
         m_signature.clear();
     }
 }
 
 void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
-    if (!m_hwnd) return;
+    if (!m_host) return;
     if (!enabled || items.empty() || !FindTaskbar()) {
         Hide(L"disabled, nothing to show or no taskbar");
         return;
@@ -264,6 +322,10 @@ void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
     const wchar_t* why = L"no taskbar rect";
     if (!GetWindowRect(m_tray, &tray) || !TaskbarUsable(tray, why)) {
         Hide(why);
+        return;
+    }
+    if (!EnsureView()) {
+        Hide(L"cannot create view window");
         return;
     }
 
@@ -291,7 +353,7 @@ void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
     const int trayH = tray.bottom - tray.top;
     h = std::min(h, trayH);
 
-    // Позиция: слева от области уведомлений, по центру панели по вертикали.
+    // Позиция: слева от области уведомлений, по центру панели по вертикали (экранные координаты).
     RECT notify = {};
     int right;
     if (m_notify && GetWindowRect(m_notify, &notify) && notify.right > notify.left
@@ -303,29 +365,37 @@ void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
     const int x = right - w;
     const int y = tray.top + (trayH - h) / 2;
 
+    // Дочернему окну координаты задаются относительно клиентской области панели.
+    const int px = m_embedded ? x - tray.left : x;
+    const int py = m_embedded ? y - tray.top : y;
+    if (px != m_px || py != m_py || w != m_w || h != m_h) {
+        SetWindowPos(m_hwnd, nullptr, px, py, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        m_px = px; m_py = py;
+    }
+
     const bool light = SystemUsesLightTheme();
 
-    // Перерисовываем только при изменении содержимого/геометрии (без мерцания).
+    // Перерисовываем только при изменении содержимого/размера (без мерцания).
     std::wstring sig;
     for (const auto& it : items) sig += it.text + L'\n';
-    sig += std::to_wstring(x) + L',' + std::to_wstring(y) + L',' + std::to_wstring(w) + L','
-           + std::to_wstring(h) + L',' + std::to_wstring(dpi) + (light ? L"L" : L"D");
+    sig += std::to_wstring(w) + L',' + std::to_wstring(h) + L',' + std::to_wstring(dpi) + (light ? L"L" : L"D");
 
-    if (sig != m_signature || !m_shown) {
-        Render(items, colW, w, h, x, y, light);
+    if (sig != m_signature) {
+        Render(items, colW, w, h, light);
         m_signature = sig;
+        m_w = w; m_h = h;
     }
 
     if (!m_shown) {
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
         m_shown = true;
     }
-    EnsureAboveTaskbar();
+    KeepOnTop();
     if (!m_isWin11) ReserveRebarSpace(x);
 }
 
 void TaskbarDisplay::Render(const std::vector<Item>& items, const std::vector<int>& colW, int w, int h,
-                            int x, int y, bool light) {
+                            bool light) {
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
     bmi.bmiHeader.biWidth = w;
@@ -374,22 +444,31 @@ void TaskbarDisplay::Render(const std::vector<Item>& items, const std::vector<in
         px[i] = (a << 24) | (c << 16) | (c << 8) | c;
     }
 
-    POINT dst = {x, y};
+    // Положение задано через SetWindowPos; здесь обновляется только содержимое.
     SIZE size = {w, h};
     POINT src = {0, 0};
     BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    UpdateLayeredWindow(m_hwnd, nullptr, &dst, &size, m_memDC, &src, 0, &bf, ULW_ALPHA);
+    UpdateLayeredWindow(m_hwnd, nullptr, nullptr, &size, m_memDC, &src, 0, &bf, ULW_ALPHA);
 
     SelectObject(m_memDC, oldBmp);
     DeleteObject(dib);
 }
 
 void TaskbarDisplay::KeepOnTop() {
-    if (m_shown && m_hwnd && IsWindow(m_tray)) EnsureAboveTaskbar();
+    if (!m_shown || !m_hwnd || !IsWindow(m_hwnd)) return;
+    if (m_embedded) {
+        // Среди дочерних окон панели (в том числе XAML-подложки Windows 11) — самым верхним.
+        if (GetWindow(m_hwnd, GW_HWNDPREV)) {
+            SetWindowPos(m_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    } else if (IsWindow(m_tray)) {
+        EnsureAboveTaskbar();
+    }
 }
 
-// Окно и панель задач — оба topmost; если панель оказалась выше (её активировали),
-// поднимаем своё окно. Если над панелью лежит что-то ещё (меню «Пуск») — не вмешиваемся.
+// Режим наложения: окно и панель задач — оба topmost; если панель оказалась выше (её
+// активировали), поднимаем своё окно. Если над панелью лежит что-то ещё (меню «Пуск»),
+// не вмешиваемся.
 void TaskbarDisplay::EnsureAboveTaskbar() {
     for (HWND h = GetWindow(m_tray, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV)) {
         if (h == m_hwnd) return;

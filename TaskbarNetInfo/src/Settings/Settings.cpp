@@ -56,6 +56,7 @@ void Settings::Load() {
     statsIntervalMs = ReadClamped(ini, L"StatsIntervalMs", 1000, 500, 10000);
     wanIntervalSec = ReadClamped(ini, L"WanIntervalSec", 300, 60, 86400);
     speedUnits = ReadClamped(ini, L"SpeedUnits", 0, 0, 1);
+    displayMode = ReadClamped(ini, L"DisplayMode", 0, 0, 1);
 
     wchar_t buf[1024] = {};
     GetPrivateProfileStringW(kSection, L"WanUrls", wanUrls.c_str(), buf, 1024, ini.c_str());
@@ -73,6 +74,7 @@ bool Settings::Save() const {
     ok &= WriteInt(ini, L"StatsIntervalMs", statsIntervalMs);
     ok &= WriteInt(ini, L"WanIntervalSec", wanIntervalSec);
     ok &= WriteInt(ini, L"SpeedUnits", speedUnits);
+    ok &= WriteInt(ini, L"DisplayMode", displayMode);
     ok &= WriteString(ini, L"WanUrls", wanUrls);
     return ok;
 }

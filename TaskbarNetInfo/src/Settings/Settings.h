@@ -13,6 +13,7 @@ struct Settings {
     int statsIntervalMs = 1000;   // 500..10000
     int wanIntervalSec = 300;     // 60..86400
     int speedUnits = 0;           // 0 = байты (KB/s, MB/s), 1 = биты (Kbps, Mbps)
+    int displayMode = 0;          // 0 = встроить в панель задач, 1 = окно поверх панели (нужен перезапуск)
 
     // Сервисы определения WAN IP через «;». Только HTTPS, порядок = приоритет.
     std::wstring wanUrls = L"https://api.ipify.org;https://icanhazip.com;https://ifconfig.me/ip";
