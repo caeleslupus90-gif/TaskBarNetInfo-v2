@@ -34,6 +34,11 @@ public:
     // Вызывать периодически: пересчитывает положение, видимость, DPI и перерисовывает при изменении.
     void Update(const std::vector<Item>& items, bool enabled);
 
+    // Быстрая лёгкая проверка z-порядка (вызывать часто, ~каждые 150 мс): панель задач
+    // поднимает себя над другими topmost-окнами при открытии флайаутов и меню — окно
+    // нужно сразу вернуть наверх, не дожидаясь обычного обновления.
+    void KeepOnTop();
+
     // Explorer перезапущен: забыть найденные окна панели.
     void Reattach();
 
@@ -43,7 +48,8 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
     bool FindTaskbar();
-    bool TaskbarUsable(const RECT& tray) const;
+    bool TaskbarUsable(const RECT& tray, const wchar_t*& why) const;
+    bool IsFullscreenAppActive(const RECT& tray) const;
     void RebuildFont(UINT dpi);
     int TextWidth(const std::wstring& s) const;
     void Render(const std::vector<Item>& items, const std::vector<int>& colW, int w, int h,
@@ -51,7 +57,7 @@ private:
     void EnsureAboveTaskbar();
     void ReserveRebarSpace(int ourLeft);
     void ReleaseRebarSpace();
-    void Hide();
+    void Hide(const wchar_t* why);
 
     HINSTANCE m_inst = nullptr;
     HWND m_owner = nullptr;

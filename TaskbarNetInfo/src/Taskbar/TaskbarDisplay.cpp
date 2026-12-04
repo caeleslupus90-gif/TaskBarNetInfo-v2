@@ -1,8 +1,6 @@
 #include "TaskbarDisplay.h"
 #include "../Messages.h"
 
-#include <shellapi.h>
-
 #include <algorithm>
 
 namespace {
@@ -130,26 +128,53 @@ bool TaskbarDisplay::FindTaskbar() {
     return true;
 }
 
+// Полноэкранное приложение: окно на переднем плане закрывает весь монитор панели и не имеет
+// заголовка (развёрнутое обычное окно заголовок имеет). Окна Explorer (флайауты панели,
+// скрытые значки, меню, рабочий стол) и наши собственные игнорируются: иначе при их открытии
+// панель задач считалась бы «закрытой полноэкранным приложением» и текст пропадал.
+bool TaskbarDisplay::IsFullscreenAppActive(const RECT& tray) const {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+
+    DWORD fgPid = 0, trayPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    GetWindowThreadProcessId(m_tray, &trayPid);
+    if (fgPid == trayPid || fgPid == GetCurrentProcessId()) return false;
+
+    HMONITOR trayMon = MonitorFromRect(&tray, MONITOR_DEFAULTTONEAREST);
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != trayMon) return false; // другой монитор
+
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    RECT r = {};
+    if (!GetMonitorInfoW(trayMon, &mi) || !GetWindowRect(fg, &r)) return false;
+    if (r.left > mi.rcMonitor.left || r.top > mi.rcMonitor.top || r.right < mi.rcMonitor.right
+        || r.bottom < mi.rcMonitor.bottom) {
+        return false;
+    }
+    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    return (style & WS_CAPTION) != WS_CAPTION;
+}
+
 // Панель должна быть горизонтальной, видимой на экране, и не должно быть полноэкранного приложения.
-bool TaskbarDisplay::TaskbarUsable(const RECT& tray) const {
-    if (!IsWindowVisible(m_tray)) return false;
+bool TaskbarDisplay::TaskbarUsable(const RECT& tray, const wchar_t*& why) const {
+    if (!IsWindowVisible(m_tray)) { why = L"taskbar not visible"; return false; }
 
     const int tw = tray.right - tray.left;
     const int th = tray.bottom - tray.top;
-    if (tw <= th) return false; // вертикальная панель не поддерживается
+    if (tw <= th) { why = L"vertical taskbar"; return false; } // вертикальная панель не поддерживается
 
     // Автоскрытая панель уходит за край экрана — показывать нечего.
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(MonitorFromRect(&tray, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    if (!GetMonitorInfoW(MonitorFromRect(&tray, MONITOR_DEFAULTTONEAREST), &mi)) { why = L"no monitor info"; return false; }
     RECT vis = {};
-    if (!IntersectRect(&vis, &tray, &mi.rcMonitor) || (vis.bottom - vis.top) < th / 2) return false;
-
-    QUERY_USER_NOTIFICATION_STATE state = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&state))
-        && (state == QUNS_BUSY || state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)) {
+    if (!IntersectRect(&vis, &tray, &mi.rcMonitor) || (vis.bottom - vis.top) < th / 2) {
+        why = L"taskbar off-screen (auto-hide)";
         return false;
     }
+
+    if (IsFullscreenAppActive(tray)) { why = L"fullscreen app"; return false; }
     return true;
 }
 
@@ -187,9 +212,14 @@ int TaskbarDisplay::TextWidth(const std::wstring& s) const {
 }
 
 // ---------------------------------------------------------------------------
-void TaskbarDisplay::Hide() {
+void TaskbarDisplay::Hide(const wchar_t* why) {
     ReleaseRebarSpace();
     if (m_shown) {
+#ifdef _DEBUG
+        OutputDebugStringW((std::wstring(L"TaskbarNetInfo: hide - ") + why + L"\n").c_str());
+#else
+        (void)why;
+#endif
         ShowWindow(m_hwnd, SW_HIDE);
         m_shown = false;
         m_signature.clear();
@@ -199,13 +229,14 @@ void TaskbarDisplay::Hide() {
 void TaskbarDisplay::Update(const std::vector<Item>& items, bool enabled) {
     if (!m_hwnd) return;
     if (!enabled || items.empty() || !FindTaskbar()) {
-        Hide();
+        Hide(L"disabled, nothing to show or no taskbar");
         return;
     }
 
     RECT tray = {};
-    if (!GetWindowRect(m_tray, &tray) || !TaskbarUsable(tray)) {
-        Hide();
+    const wchar_t* why = L"no taskbar rect";
+    if (!GetWindowRect(m_tray, &tray) || !TaskbarUsable(tray, why)) {
+        Hide(why);
         return;
     }
 
@@ -324,6 +355,10 @@ void TaskbarDisplay::Render(const std::vector<Item>& items, const std::vector<in
 
     SelectObject(m_memDC, oldBmp);
     DeleteObject(dib);
+}
+
+void TaskbarDisplay::KeepOnTop() {
+    if (m_shown && m_hwnd && IsWindow(m_tray)) EnsureAboveTaskbar();
 }
 
 // Окно и панель задач — оба topmost; если панель оказалась выше (её активировали),

@@ -11,6 +11,8 @@ const wchar_t kMutexName[] = L"Local\\TaskbarNetInfo.SingleInstance";
 
 const UINT_PTR kTimerTick = 1;
 const UINT_PTR kTimerNet = 2;
+const UINT_PTR kTimerGuard = 3;        // быстрая проверка z-порядка
+const UINT kGuardIntervalMs = 150;
 const UINT kNetDebounceMs = 800;       // сеть «дребезжит» несколькими уведомлениями подряд
 const ULONGLONG kLanRecheckMs = 15000; // страховка на случай пропущенных уведомлений
 
@@ -88,6 +90,7 @@ bool Application::Initialize() {
 
     m_net.Update(); // базовая точка для расчёта скорости
     StartTick();
+    SetTimer(m_hwnd, kTimerGuard, kGuardIntervalMs, nullptr);
     UpdateDisplay();
     return true;
 }
@@ -96,6 +99,7 @@ void Application::Cleanup() {
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerTick);
         KillTimer(m_hwnd, kTimerNet);
+        KillTimer(m_hwnd, kTimerGuard);
     }
     if (m_notifyIface) { CancelMibChangeNotify2(m_notifyIface); m_notifyIface = nullptr; }
     if (m_notifyAddr) { CancelMibChangeNotify2(m_notifyAddr); m_notifyAddr = nullptr; }
@@ -283,6 +287,8 @@ LRESULT CALLBACK Application::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_TIMER:
             if (wp == kTimerTick) {
                 self->OnTick();
+            } else if (wp == kTimerGuard) {
+                self->m_display.KeepOnTop();
             } else if (wp == kTimerNet) {
                 KillTimer(hwnd, kTimerNet);
                 const bool force = self->m_netForce;
